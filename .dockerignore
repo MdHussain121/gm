@@ -1,0 +1,9 @@
+.git
+**/node_modules
+panel/.next
+panel/data
+panel/.env*
+!panel/.env.example
+book.bin
+tools/tb-data
+*.exe

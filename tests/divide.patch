@@ -1,0 +1,25 @@
+diff --git a/gm.cpp b/gm.cpp
+--- a/gm.cpp (pristine copy: tests/gm_original.cpp, pre-patch SHA256 8753948981B3E3389063FD9C8BEDDBFA924378D4E37C805CD9049096C1785663)
+index 458a960..cad4128 100644
+--- a/tests/gm_original.cpp
++++ b/gm.cpp
+@@ -676,6 +676,19 @@ int main(int argc, char **argv) {
+     initAll();
+     for (int d = 1; d < 64; d++) for (int m = 1; m < 64; m++) lmrT[d][m] = (int)(0.75 + log((double)d) * log((double)m) / 2.25);
+     ttResize(128);
++    // TEST-ONLY (Section 2 harness): "divide <depth> [fen]" prints per-root-move
++    // subtree counts + Total, mirroring classic perft divide. No engine logic touched.
++    if (argc > 1 && !strcmp(argv[1], "divide")) {
++        Pos p; setFen(p, argc > 3 ? argv[3] : START);
++        int d = argc > 2 ? atoi(argv[2]) : 5;
++        U64 total = 0;
++        if (d >= 1) {
++            int mv[256], n = genMoves(p, mv, false);
++            for (int i = 0; i < n; i++) { Pos q = p; if (makeMove(q, mv[i])) { U64 c = perft(q, d - 1); printf("%s %llu\n", moveStr(mv[i]).c_str(), (unsigned long long)c); total += c; } }
++        }
++        printf("Total %llu\n", (unsigned long long)total);
++        return 0;
++    }
+     if (argc > 1 && !strcmp(argv[1], "perft")) {
+         Pos p; setFen(p, argc > 3 ? argv[3] : START);
+         auto t = chrono::steady_clock::now();

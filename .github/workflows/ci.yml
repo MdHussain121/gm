@@ -1,0 +1,114 @@
+# CI for the GM engine.
+# Engine: portable GCC/Clang build (MSVC unsupported by design), bench
+# signature invariant, perft+mates gate, CMake smoke build.
+# Windows: MinGW-w64 (MSYS2) build + bench/perft smoke — the documented
+# Windows toolchain; the full test gate runs on Linux.
+# macOS: Clang build + bench/perft smoke (Apple Silicon runners).
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine-linux:
+    name: Engine (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies (python-chess oracle)
+        run: python -m pip install -r requirements.txt
+
+      - name: Build (portable, -Wpedantic)
+        run: |
+          make clean
+          make PY=python CXXFLAGS="-O2 -std=c++17 -Wall -Wextra -Wpedantic"
+
+      - name: Bench signature invariant
+        run: |
+          ./gm bench 12 > bench.txt
+          tail -n 1 bench.txt
+          grep -q "bench-signature 0d2e6df00b24528a" bench.txt
+
+      - name: Behaviour gate (perft + mates)
+        run: make PY=python test
+
+      - name: CMake smoke build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j2
+          ./build/gm bench 12 > cmake-bench.txt
+          tail -n 1 cmake-bench.txt
+          grep -q "bench-signature 0d2e6df00b24528a" cmake-bench.txt
+
+  engine-macos:
+    name: Engine (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies (python-chess oracle)
+        run: python -m pip install -r requirements.txt
+
+      - name: Build (Clang, portable)
+        run: |
+          make clean
+          make PY=python CXX=clang++ CXXFLAGS="-O2 -std=c++17 -Wall -Wextra -Wpedantic"
+
+      - name: Bench signature invariant + UCI smoke
+        run: |
+          ./gm bench 12 > bench.txt
+          tail -n 1 bench.txt
+          grep -q "bench-signature 0d2e6df00b24528a" bench.txt
+          printf 'uci\nisready\nquit\n' | ./gm | grep -q "uciok"
+
+      - name: Behaviour gate (perft + mates)
+        run: make PY=python test
+
+  engine-windows:
+    name: Engine (Windows/MinGW)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-python
+            make
+
+      - name: Build, bench and perft smoke (MinGW-w64)
+        shell: msys2 {0}
+        run: |
+          set -e
+          make PY=python CXXFLAGS="-O2 -std=c++17 -Wall -Wextra -Wpedantic"
+          ./gm.exe bench 12 > bench.txt
+          tail -n 1 bench.txt
+          grep -q "bench-signature 0d2e6df00b24528a" bench.txt
+          ./gm.exe perft 4 | grep -q "197281"
+          printf 'uci\nisready\nquit\n' | ./gm.exe | grep -q "uciok"

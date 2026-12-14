@@ -1,0 +1,27 @@
+{
+  "meta": {
+    "source": "tests/README_MATCHES.md 'Tuning plan' + 'Runtime UCI options'; all 11 names are runtime spin globals in src/eval.h (defaults = former literals).",
+    "semantics": "start = current engine default. min/max = SPSA search box (README 'plausible range'), which is narrower than the UCI clamp range. step = initial SPSA perturbation magnitude c0 (README 'SPSA step (initial)'), in raw units; SPSA perturbs in step-normalised units (see scripts/spsa.py).",
+    "hardware_note": "Reference host measurements were taken on a hybrid 10-core host; match concurrency is host-specific - set it per machine. All matches go through scripts/run_match.ps1.",
+    "campaign_estimate": "README_MATCHES.md: ~24000 games ~= 27 wall-hours single-process @40ms (60 iter x 2x200 games); a 30-iter x 2x150 coarse run ~= 10h."
+  },
+  "params": [
+    {"name": "AspirationDelta", "start": 20,  "min": 10,  "max": 50,  "step": 8,  "uci_min": 1,   "uci_max": 500,  "rationale": "Aspiration window half-width around alpha/beta. README plausible 10-50, step +-8. Too wide nullifies aspiration benefit; too narrow causes re-search churn."},
+    {"name": "RfpMargin",       "start": 85,  "min": 50,  "max": 150, "step": 15, "uci_min": 0,   "uci_max": 500,  "rationale": "Reverse-futility margin per depth. README 50-150, step +-15. Probe-verified lever: 200 vs default 85 changed startpos d10 nodes +90%."},
+    {"name": "NullRBase",       "start": 3,   "min": 2,   "max": 4,   "step": 1,  "uci_min": 0,   "uci_max": 10,   "rationale": "Base null-move reduction. README 2-4, Bernoulli +-1 (smallest useful integer step)."},
+    {"name": "NullRDepthDiv",   "start": 4,   "min": 3,   "max": 6,   "step": 1,  "uci_min": 1,   "uci_max": 10,   "rationale": "Null-move reduction depth divisor. README 3-6, +-1."},
+    {"name": "NullEvalDiv",     "start": 200, "min": 100, "max": 300, "step": 50, "uci_min": 10,  "uci_max": 1000, "rationale": "Null-move eval margin divisor. README 100-300, +-50."},
+    {"name": "FutilityBase",    "start": 100, "min": 50,  "max": 200, "step": 25, "uci_min": 0,   "uci_max": 500,  "rationale": "Futility pruning base margin. README 50-200, +-25."},
+    {"name": "FutilitySlope",   "start": 110, "min": 50,  "max": 200, "step": 25, "uci_min": 0,   "uci_max": 500,  "rationale": "Futility margin per-depth slope. README 50-200, +-25."},
+    {"name": "LmpBase",         "start": 3,   "min": 2,   "max": 6,   "step": 1,  "uci_min": 0,   "uci_max": 20,   "rationale": "Late-move-pruning move-count base. README 2-6, +-1."},
+    {"name": "DeltaMargin",     "start": 200, "min": 100, "max": 400, "step": 50, "uci_min": 0,   "uci_max": 1000, "rationale": "Delta pruning margin in qsearch. README 100-400, +-50."},
+    {"name": "Tempo",           "start": 10,  "min": 0,   "max": 25,  "step": 5,  "uci_min": 0,   "uci_max": 100,  "rationale": "Static-eval tempo bonus (side-to-move). README 0-25, +-5. Sign/structure is engine-fixed; only magnitude is tuned here."},
+    {"name": "ThreatScale",     "start": 100, "min": 50,  "max": 150, "step": 25, "uci_min": 0,   "uci_max": 300,  "rationale": "Percent multiplier on GM_EVAL2 pawn-threat mg/eg penalties (100 = identity). README 50-150%, +-25%. The underlying per-piece weights are Texel terms (tests/texel_dump.cpp), ThreatScale is their runtime SPSA scale."}
+  ],
+  "excluded": [
+    {"name": "Hash", "rationale": "EXCLUDED from SPSA. (1) It is a memory/allocation knob clamped [1,4096] MB, not a search-strength constant: changing it changes nodes/sec and TT behaviour non-smoothly and confounds every other parameter. (2) Large values really allocate (the removed fuzz case used Hash=999999999 -> ~4GiB); SPSA must never drive allocation size blindly. (3) F12 keep-old-on-failure semantics make its effect history-dependent. Fix Hash for a whole campaign (recorded by run_match.ps1 config block); tune it, if ever, by separate memory-vs-strength measurement, not SPSA."},
+    {"name": "MoveOverhead", "rationale": "EXCLUDED from SPSA. It is a time-management reserve (ms held back from movetime), not a search/eval strength constant. At fixed match movetime, tuning it trades thinking time against overhead rather than strength, and interacts with host load/affinity. Keep at engine default 10 for a campaign (record in config); final SPRT verdicts are at fixed movetime with default overhead."},
+    {"name": "GM_SEE / GM_EVAL2 / GM_CM / GM_IIR (compile-time)", "rationale": "Not runtime UCI spins (built with -DGM_*=0/1 and SPRT-gated as whole features in Section 6). Cannot be SPSA-perturbed per iteration without rebuilding. Out of scope for this harness."},
+    {"name": "PeSTO PSQT values (768 mg + 768 eg)", "rationale": "Explicitly a later phase in README_MATCHES.md ('only after search SPSA + Texel terms converge'). texel_dump.cpp emits sparse per-piece-square PST sums so a future PSQT tuner can consume them; the current Texel trainer treats PST only as aggregate scale (locked by default)."}
+  ]
+}

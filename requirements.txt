@@ -1,0 +1,5 @@
+# Optional Python dependency for the test oracle and the match/book
+# tools (tests/run_tests.py oracle cases, tests/match.py,
+# tests/tb_test.py, tools/merge_cerebellum.py, scripts/texel_gen.py).
+# The core perft/mates gate runs without it (oracle cases SKIP).
+python-chess>=1.0

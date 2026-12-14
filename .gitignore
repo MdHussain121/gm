@@ -1,0 +1,103 @@
+# GM -- gitignore (final layout). Ignores rebuildable binaries/caches and
+# generated outputs. Source, docs, test scripts stay tracked; generated
+# test results (tests/results/) are written by the harness on every run
+# and are not committed.
+# Binaries are rebuildable: see README.md (Building) and tests/README.md
+# for exact commands. The pristine pre-patch sources (formerly
+# tests/gm_original.cpp, tests/gm_pre_s8.cpp) live in git history
+# (e.g. `git show gm_m4:tests/gm_original.cpp`).
+
+# Root build outputs (Makefile all/release/debug/asan/tsan + NATIVE=1)
+/gm
+/gm.exe
+/gm_release.exe
+/gm_debug.exe
+/gm_asan.exe
+/gm_tsan.exe
+
+# CMake build trees / caches
+/build/
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+
+# All prebuilt/test binaries and artefacts (rebuildable; ~34 MB in tests/bin/)
+/bin/
+tests/bin/
+*.exe
+*.pdb
+*.dll
+*.obj
+*.o
+*.ilk
+*.exp
+*.lib
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Test outputs are generated on every harness run (results.json/summary.md,
+# per-match games/logs are large and regenerable).
+/tests/results/
+# Match queue lock artefacts (scripts/run_match.{ps1,sh}); a killed holder
+# can leave the lockdir behind -- stale-steal in the wrappers handles it.
+/scripts/.match-queue.lock/
+scripts/.match-queue.lock.stale.*/
+scripts/.match-queue.flock
+*.log
+
+# Downloaded Syzygy tablebases (~1GB subset; tools/get_tablebases.{sh,ps1})
+/tools/tb-data/
+
+# Polyglot opening book binary (supplied by the user; not committed --
+# regeneration and checksum in data/book_report.md)
+/book.bin
+book.bin
+/data/book.bin
+
+# External Stockfish source snapshot (not GM code; re-obtain externally --
+# never vendor upstream GPL source into this repo).
+tests/probes/sf_src/
+
+# Coverage / profiling artefacts if ever generated (PGO is not used, report S5)
+*.gcda
+*.gcno
+*.gcov
+*.profraw
+*.profdata
+*.prof
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Internal research docs / ledgers (kept local; never published)
+recon_notes.md
+budget_ledger.json
+.budget_ledger.lock
+/scripts/.match-slots/
+/scripts/.budget.lock/
+*.log.err
+*.err
+/reports/
+/.worktrees/
+/DECISIONS.md
+/run_match.sh
+/launch.bat
+
+# Web panel (kept local; never published) + runtime/secrets defence-in-depth
+/panel/
+panel/.env*
+!panel/.env.example
+panel/data/
+**/secrets.json
+**/node_modules/
+panel/.next/
+
+# Book/tool data not covered by the book.bin basename rule above
+/tools/book-data/
+*.7z

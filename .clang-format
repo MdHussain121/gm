@@ -1,0 +1,19 @@
+# GM engine style config (Section 8) -- CONFIG ONLY.
+# The existing tree was NOT reformatted with this file (a whole-tree reformat
+# would defeat review of the verbatim split). It documents the de-facto style
+# of the original single file for future edits: new code should match the
+# surrounding style; do not run clang-format over the whole tree casually.
+BasedOnStyle: LLVM
+Language: Cpp
+Standard: c++17
+ColumnLimit: 0
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+BreakBeforeBraces: Attach
+AllowShortIfStatementsOnASingleLine: true
+AllowShortLoopsOnASingleLine: true
+AllowShortFunctionsOnASingleLine: Empty
+IndentCaseLabels: true
+PointerAlignment: Left
+SpaceAfterCStyleCast: true
