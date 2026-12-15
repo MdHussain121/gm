@@ -97,6 +97,9 @@ panel/data/
 **/secrets.json
 **/node_modules/
 panel/.next/
+# Root env files (local config/secrets at repo root, if ever created)
+/.env*
+!/.env.example
 
 # Book/tool data not covered by the book.bin basename rule above
 /tools/book-data/
