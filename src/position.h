@@ -645,7 +645,7 @@ static string moveStr(int m) {
     if (mpromo(m)) s += "pnbrqk"[mpromo(m)];
     return s;
 }
-static int parseMove(const Pos &p, const string &s) {
+static int parseMove(const Pos &p, string_view s) {
     if (s.size() < 4 || s.size() > 5) return 0;
     if (s[0] < 'a' || s[0] > 'h' || s[1] < '1' || s[1] > '8' ||
         s[2] < 'a' || s[2] > 'h' || s[3] < '1' || s[3] > '8') return 0;
