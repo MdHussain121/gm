@@ -7,7 +7,7 @@
 // ---------------------------------------------------------------- search
 struct TTE { U64 key; int move; int16_t score; int8_t depth; uint8_t flag; };
 enum { T_EXACT = 1, T_LOWER = 2, T_UPPER = 3 };
-static vector<TTE> tt; static U64 ttMask = 0;
+static vector<TTE> tt; static TTE *ttPtr = nullptr; static U64 ttMask = 0;
 static void ttResize(size_t mb) {
     size_t n = 1; while (n * 2 * sizeof(TTE) <= mb * 1024 * 1024) n *= 2;
     // F12: build the new table first and swap only on success. On allocation
@@ -17,7 +17,7 @@ static void ttResize(size_t mb) {
     // must still answer readyok afterwards (previously uncaught -> terminate).
     try {
         vector<TTE> fresh(n, TTE{0, 0, 0, 0, 0});
-        tt.swap(fresh); ttMask = n - 1;
+        tt.swap(fresh); ttPtr = tt.data(); ttMask = n - 1;
     } catch (...) {
         // Keep-old path: tt and ttMask untouched (see above).
     }
@@ -113,8 +113,10 @@ static inline U64 attackersOfSq(const Pos &p, int sq, U64 occ, int side) {
     U64 a = pawnAtt[side ^ 1][sq] & p.bb[side * 6 + PAWN];
     a |= knightAtt[sq] & p.bb[side * 6 + KNIGHT];
     a |= kingAtt[sq] & p.bb[side * 6 + KING];
-    a |= bishopAtt(sq, occ) & (p.bb[side * 6 + BISHOP] | p.bb[side * 6 + QUEEN]);
-    a |= rookAtt(sq, occ) & (p.bb[side * 6 + ROOK] | p.bb[side * 6 + QUEEN]);
+    U64 bq = p.bb[side * 6 + BISHOP] | p.bb[side * 6 + QUEEN];
+    if (pseudoBishopAtt[sq] & bq) a |= bishopAtt(sq, occ) & bq;
+    U64 rq = p.bb[side * 6 + ROOK] | p.bb[side * 6 + QUEEN];
+    if (pseudoRookAtt[sq] & rq) a |= rookAtt(sq, occ) & rq;
     return a & occ;
 }
 // Static exchange evaluation (swap-off) of capture/promotion-capture m. King captures are
@@ -131,17 +133,21 @@ static int seeMove(const Pos &p, int m) {
     int curSide = us ^ 1;
     while (d < 31) {
         int attSq = -1, attPt = -1;
-        U64 bAtt = bishopAtt(to, occ), rAtt = rookAtt(to, occ); // computed once per swap iteration, reused for BISHOP/ROOK/QUEEN below
-        for (int pt = PAWN; pt <= KING && attPt < 0; pt++) {
-            U64 a = 0;
-            if (pt == PAWN) a = pawnAtt[curSide ^ 1][to] & p.bb[curSide * 6 + PAWN];
-            else if (pt == KNIGHT) a = knightAtt[to] & p.bb[curSide * 6 + KNIGHT];
-            else if (pt == BISHOP) a = bAtt & p.bb[curSide * 6 + BISHOP];
-            else if (pt == ROOK) a = rAtt & p.bb[curSide * 6 + ROOK];
-            else if (pt == QUEEN) a = (bAtt | rAtt) & p.bb[curSide * 6 + QUEEN];
-            else a = kingAtt[to] & p.bb[curSide * 6 + KING];
-            a &= occ;
-            if (a) { attSq = lsb(a); attPt = pt; }
+        int base = curSide * 6;
+        U64 a = pawnAtt[curSide ^ 1][to] & p.bb[base + PAWN] & occ;
+        if (a) { attSq = lsb(a); attPt = PAWN; }
+        else if ((a = knightAtt[to] & p.bb[base + KNIGHT] & occ)) { attSq = lsb(a); attPt = KNIGHT; }
+        else {
+            U64 bAtt = 0, rAtt = 0;
+            U64 bish = p.bb[base + BISHOP] & occ;
+            U64 rook = p.bb[base + ROOK] & occ;
+            U64 queen = p.bb[base + QUEEN] & occ;
+            if ((pseudoBishopAtt[to] & (bish | queen))) bAtt = bishopAtt(to, occ);
+            if ((pseudoRookAtt[to] & (rook | queen))) rAtt = rookAtt(to, occ);
+            if ((a = bAtt & bish)) { attSq = lsb(a); attPt = BISHOP; }
+            else if ((a = rAtt & rook)) { attSq = lsb(a); attPt = ROOK; }
+            else if ((a = (bAtt | rAtt) & queen)) { attSq = lsb(a); attPt = QUEEN; }
+            else if ((a = kingAtt[to] & p.bb[base + KING] & occ)) { attSq = lsb(a); attPt = KING; }
         }
         if (attPt < 0) break;
         if (attPt == KING && attackersOfSq(p, to, occ & ~bit(attSq), curSide ^ 1)) break; // king may not capture into attack
@@ -277,7 +283,7 @@ static bool isPseudoLegal(const Pos &p, int m) {
 // (optQsearchTTUpper); in-window results are not stored. Master-gated by
 // optQsearchTT, so optQsearchTT=0 is fully inert (no TT writes).
 static void qsTTStoreBound(const Pos &p, int best, int origAlpha, int beta) {
-    if (!optQsearchTT || tt.empty()) return;
+    if (!optQsearchTT || !ttPtr) return;
     if (abs(best) > MATE - MAXPLY) return;
     uint8_t flag;
     if (best >= beta) flag = T_LOWER;
@@ -285,12 +291,15 @@ static void qsTTStoreBound(const Pos &p, int best, int origAlpha, int beta) {
         if (!optQsearchTTUpper) return;
         flag = T_UPPER;
     } else return;
-    TTE &e = tt[p.key & ttMask];
+    TTE &e = ttPtr[p.key & ttMask];
     if (e.flag != 0 && e.depth > 0) return; // never evict a main-search entry
     e.key = p.key; e.move = 0; e.score = (int16_t)best; e.depth = 0; e.flag = flag;
 }
 
 template<int Pt, bool CapsOnly, typename EmitCap, typename EmitQuiet>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
 static inline bool genStagedPiece(const Pos &p, U64 opp, U64 targets, EmitCap &&emitCap, EmitQuiet &&emitQuiet) {
     int us = p.side, them = us ^ 1;
     const int attPen = VAL[0] - VAL[Pt] / 16;
@@ -336,13 +345,13 @@ static void genStagedMoves(const Pos &p, int searchedTT, bool chk, int *capMv, i
     U64 own = p.occ[us], opp = p.occ[them], all = p.all;
     U64 targets = CapsOnly ? opp : ~own;
     int total = 0;
-    auto emitCap = [&](int m, int sc) -> bool {
+    auto emitCap = [&](int m, int sc) __attribute__((always_inline)) -> bool {
         if (__builtin_expect(total >= MAXGENMOVES, 0)) return false;
         total++;
         if (m != searchedTT) { capMv[nCap] = m; capSc[nCap] = CapBase + sc; nCap++; }
         return true;
     };
-    auto emitQuiet = [&](int m) -> bool {
+    auto emitQuiet = [&](int m) __attribute__((always_inline)) -> bool {
         if constexpr (CapsOnly) return true;
         if (__builtin_expect(total >= MAXGENMOVES, 0)) return false;
         total++;
@@ -406,6 +415,64 @@ static void genStagedMoves(const Pos &p, int searchedTT, bool chk, int *capMv, i
     }
 }
 
+static void genQuietMoves(const Pos &p, int searchedTT, bool chk, int *quietMv, int &nQuiet, int maxTotal) {
+    nQuiet = 0;
+    int us = p.side;
+    U64 all = p.all, empty = ~all;
+    int total = 0;
+    auto emitQuiet = [&](int m) __attribute__((always_inline)) -> bool {
+        if (__builtin_expect(total >= maxTotal, 0)) return false;
+        total++;
+        if (m != searchedTT) quietMv[nQuiet++] = m;
+        return true;
+    };
+    for (U64 b = p.bb[us * 6 + KNIGHT]; b;) {
+        int from = poplsb(b);
+        for (U64 q = knightAtt[from] & empty; q;) { if (!emitQuiet(from | (poplsb(q) << 6))) return; }
+    }
+    for (U64 b = p.bb[us * 6 + BISHOP]; b;) {
+        int from = poplsb(b);
+        for (U64 q = bishopAtt(from, all) & empty; q;) { if (!emitQuiet(from | (poplsb(q) << 6))) return; }
+    }
+    for (U64 b = p.bb[us * 6 + ROOK]; b;) {
+        int from = poplsb(b);
+        for (U64 q = rookAtt(from, all) & empty; q;) { if (!emitQuiet(from | (poplsb(q) << 6))) return; }
+    }
+    for (U64 b = p.bb[us * 6 + QUEEN]; b;) {
+        int from = poplsb(b);
+        for (U64 q = (bishopAtt(from, all) | rookAtt(from, all)) & empty; q;) { if (!emitQuiet(from | (poplsb(q) << 6))) return; }
+    }
+    for (U64 b = p.bb[us * 6 + KING]; b;) {
+        int from = poplsb(b);
+        for (U64 q = kingAtt[from] & empty; q;) { if (!emitQuiet(from | (poplsb(q) << 6))) return; }
+    }
+    U64 pawns = p.bb[us * 6 + PAWN];
+    if (pawns) {
+        int up = us == WHITE ? 8 : -8, promoR = us == WHITE ? 6 : 1, startR = us == WHITE ? 1 : 6;
+        while (pawns) {
+            int from = poplsb(pawns), r = from >> 3;
+            if (r != promoR) {
+                int to = from + up;
+                if (!(all & bit(to))) {
+                    if (!emitQuiet(from | (to << 6))) return;
+                    if (r == startR && !(all & bit(to + up))) {
+                        if (!emitQuiet(from | ((to + up) << 6) | DPF)) return;
+                    }
+                }
+            }
+        }
+    }
+    if (p.castle && !chk) {
+        if (us == WHITE) {
+            if ((p.castle & 1) && p.mb[4] == WHITE * 6 + KING && p.mb[7] == WHITE * 6 + ROOK && !(all & (bit(5) | bit(6))) && !attacked(p, 5, BLACK) && !attacked(p, 6, BLACK)) if (!emitQuiet(4 | (6 << 6) | CASF)) return;
+            if ((p.castle & 2) && p.mb[4] == WHITE * 6 + KING && p.mb[0] == WHITE * 6 + ROOK && !(all & (bit(1) | bit(2) | bit(3))) && !attacked(p, 3, BLACK) && !attacked(p, 2, BLACK)) if (!emitQuiet(4 | (2 << 6) | CASF)) return;
+        } else {
+            if ((p.castle & 4) && p.mb[60] == BLACK * 6 + KING && p.mb[63] == BLACK * 6 + ROOK && !(all & (bit(61) | bit(62))) && !attacked(p, 61, WHITE) && !attacked(p, 62, WHITE)) if (!emitQuiet(60 | (62 << 6) | CASF)) return;
+            if ((p.castle & 8) && p.mb[60] == BLACK * 6 + KING && p.mb[56] == BLACK * 6 + ROOK && !(all & (bit(57) | bit(58) | bit(59))) && !attacked(p, 59, WHITE) && !attacked(p, 58, WHITE)) if (!emitQuiet(60 | (58 << 6) | CASF)) return;
+        }
+    }
+}
+
 static int qsearch(Pos &p, int alpha, int beta, int ply, int chkArg = -1, int pvQSArg = -1);
 // sp3 noinline extraction of qsearch's unstaged (!optStagedPick) picker loop,
 // adapted to the sp2 analytic legality form (isLegalMove/makeMoveLegal and a
@@ -433,6 +500,9 @@ static int qsearchUnstaged(Pos &p, int alpha, int beta, int ply, bool chk, int s
         if (!piInit) { initPinInfo(p, pi, chk ? 1 : 0); piInit = true; }
         if (!isLegalMove(p, m, pi)) continue;
         Pos q = p; makeMoveLegal(q, m);
+#if defined(__GNUC__) || defined(__clang__)
+        if (optQsearchTT && ttPtr) __builtin_prefetch(&ttPtr[q.key & ttMask]);
+#endif
         legal++;
         int s = -qsearch(q, -beta, -alpha, ply + 1, -1, (beta - alpha > 1) ? 1 : 0);
         if (stopFlag) return 0;
@@ -462,8 +532,8 @@ static int qsearch(Pos &p, int alpha, int beta, int ply, int chkArg, int pvQSArg
     bool pvQS = pvQSArg >= 0 ? (bool)pvQSArg : (beta - alpha > 1);
     // R02 probe (spec 09): after half>=100, before stand-pat; only !chk && !pvQS;
     // bound-fit returns only (LOWER>=beta, UPPER<=alpha); EXACT never returned.
-    if (optQsearchTT && !chk && !pvQS && !tt.empty()) {
-        const TTE &e = tt[p.key & ttMask];
+    if (optQsearchTT && !chk && !pvQS && ttPtr) {
+        const TTE &e = ttPtr[p.key & ttMask];
         if (e.key == p.key && e.flag != 0 && e.flag != T_EXACT) {
             int s = fromTT(e.score, ply);
             if ((e.flag == T_LOWER && s >= beta) || (e.flag == T_UPPER && s <= alpha)) return s;
@@ -511,6 +581,9 @@ static int qsearch(Pos &p, int alpha, int beta, int ply, int chkArg, int pvQSArg
                 if (!isLegalMove(p, m, pi)) continue;
             }
             Pos q = p; makeMoveLegal(q, m);
+#if defined(__GNUC__) || defined(__clang__)
+            if (optQsearchTT && ttPtr) __builtin_prefetch(&ttPtr[q.key & ttMask]);
+#endif
             legal++;
             int s = -qsearch(q, -beta, -alpha, ply + 1, -1, (beta - alpha > 1) ? 1 : 0);
             if (stopFlag) return 0;
@@ -532,6 +605,23 @@ static inline bool iirEligible(bool enabled, bool pv, int ttMove, bool chk, int 
     return enabled && (pv || cutNode) && !excludedMove && ttMove == 0 && !chk && ply > 0 && depth >= minDepth;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void recordQuietCutoff(int us, int m, int prevMove, int depth, int ply, const int *quietList, int nq) {
+    if (optCounterMove && prevMove) counterMove[us][mfrom(prevMove)][mto(prevMove)] = m;
+    if (killers[ply][0] != m) { killers[ply][1] = killers[ply][0]; killers[ply][0] = m; }
+    int bonus = min(depth * depth, 400);
+    bool recorded = false;
+    for (int k = 0; k < nq; k++) {
+        int qm = quietList[k]; int &h = history[us][mfrom(qm)][mto(qm)];
+        int b = (qm == m) ? bonus : -bonus;
+        if (qm == m) recorded = true;
+        h += b - h * abs(b) / 16384;
+    }
+    if (!recorded) { int &h = history[us][mfrom(m)][mto(m)]; h += bonus - h * bonus / 16384; }
+}
+
 static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, int prevMove = 0, int chkArg = -1, bool cutNode = false, int excludedMove = 0) {
     if (!excludedMove) pvLen[ply] = ply;
     bool pv = beta - alpha > 1;
@@ -545,7 +635,9 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             if (!nH) return piH.checkers ? -MATE + ply : 0;
             return 0;
         }
-        for (int i = histN - 3; i >= 0 && i >= histN - 1 - p.half; i -= 2) if (histKeys[i] == p.key) return 0;
+        if (p.half >= 4) {
+            for (int i = histN - 3; i >= 0 && i >= histN - 1 - p.half; i -= 2) if (histKeys[i] == p.key) return 0;
+        }
         alpha = max(alpha, -MATE + ply); beta = min(beta, MATE - ply - 1);
         if (alpha >= beta) return alpha;
     }
@@ -557,7 +649,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
     if (stopFlag) return 0;
     if (ply >= MAXPLY - 1) return evaluate(p);
 
-    TTE &e = tt[p.key & ttMask];
+    TTE &e = ttPtr[p.key & ttMask];
     int ttMove = 0;
     bool ttHit = false;
     int ttScore = 0;
@@ -609,7 +701,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             if (q.ep >= 0) { if (epPlayable(q)) q.key ^= zEp[q.ep & 7]; q.ep = -1; } // F9: clear EP key term only if hashed
             q.side ^= 1; q.key ^= zSide; q.half++;
 #if defined(__GNUC__) || defined(__clang__)
-            __builtin_prefetch(&tt[q.key & ttMask]);
+            __builtin_prefetch(&ttPtr[q.key & ttMask]);
 #endif
             int R = optNullRBase + depth / optNullRDepthDiv + min((staticEval - beta) / optNullEvalDiv, 3);
             histKeys[histN++] = q.key;
@@ -689,7 +781,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
         Pos q = p;
         makeMoveLegal(q, m);
 #if defined(__GNUC__) || defined(__clang__)
-        __builtin_prefetch(&tt[q.key & ttMask]);
+        __builtin_prefetch(&ttPtr[q.key & ttMask]);
 #endif
         histKeys[histN++] = q.key;
         int childChk = moveGivesCheck ? 1 : 0;
@@ -720,26 +812,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
                     pvLen[ply] = max(pvLen[ply + 1], ply + 1);
                 }
                 if (s >= beta) {
-                    if (quiet) {
-                        // D4 CM update (runtime-gated, always compiled; replaces #if GM_CM). NOTE for F5 owner: this single line sits inside the F5 quiet cutoff block.
-                        if (optCounterMove && prevMove) counterMove[us][mfrom(prevMove)][mto(prevMove)] = m;
-                        if (killers[ply][0] != m) { killers[ply][1] = killers[ply][0]; killers[ply][0] = m; }
-                        int bonus = min(depth * depth, 400);
-                        bool recorded = false;
-                        for (int k = 0; k < nq; k++) {
-                            int qm = quietList[k]; int &h = history[us][mfrom(qm)][mto(qm)];
-                            int b = (qm == m) ? bonus : -bonus;
-                            if (qm == m) recorded = true;
-                            h += b - h * abs(b) / 16384;
-                        }
-                        // F5 variant: a cutoff quiet searched past the 64-cap was
-                        // never recorded, so it got no bonus (the Step-1a probe
-                        // caught this). Grant it the bonus directly, but do NOT
-                        // extend penalties to quiets 65+ (the 256-list variant
-                        // measured -28.7 Elo in the M1 sanity match; bisect
-                        // m1-minus-F5 = +0.9, so penalty extension is suspect).
-                        if (!recorded) { int &h = history[us][mfrom(m)][mto(m)]; h += bonus - h * bonus / 16384; }
-                    }
+                    if (quiet) recordQuietCutoff(us, m, prevMove, depth, ply, quietList, nq);
                     if (ply == 0 && tsTally) rootShareAcc[tsIdx] += nodes - tsBefore; // R26 tally (beta exit)
                     return TM_BETA;
                 }
@@ -772,22 +845,21 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             if (res == TM_BETA) goto done_moves;
         }
         {
-            int capMv[MAXGENMOVES], nCap, nQuiet;
+            int capMv[MAXGENMOVES], nCap, nQuiet = 0;
             // Quiets land in mv[0..nQuiet), capture scores in mvSc, capture SEE
             // hints in mvSee (sp3 in-place reuse: bad captures compact into the
             // front slots of capMv/mvSc/mvSee, stage-4 quiet scores reuse mvSc).
-            genStagedMoves<false, 0>(p, searchedTT, chk, capMv, mvSc, nCap, mv, nQuiet);
-            for (int i = 0; i < nCap; i++) mvSee[i] = SEE_HINT_UNKNOWN;
+            genStagedMoves<true, 0>(p, searchedTT, chk, capMv, mvSc, nCap, nullptr, nQuiet);
             // Stage 1: Good captures (lazy SEE >= 0) & promotions; bad captures
             // compact in-place (nBad <= i always).
             int nBad = 0;
             for (int i = 0; i < nCap; i++) {
                 int bi = i; for (int j = i + 1; j < nCap; j++) if (mvSc[j] > mvSc[bi]) bi = j;
-                swap(mvSc[i], mvSc[bi]); swap(capMv[i], capMv[bi]); swap(mvSee[i], mvSee[bi]);
+                swap(mvSc[i], mvSc[bi]); swap(capMv[i], capMv[bi]);
                 int m = capMv[i];
                 int curSc = mvSc[i];
                 bool isCap = (m & EPF) || p.mb[mto(m)] != EMPTY;
-                int seeHint = mvSee[i];
+                int seeHint = SEE_HINT_UNKNOWN;
 #if GM_SEE
                 if (isCap) {
                     int s = seeMove(p, m);
@@ -803,6 +875,8 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
                 if (res == TM_MULTICUT) return multiCutVal;
                 if (res == TM_BETA) goto done_moves;
             }
+            // Generate quiets lazily only if Stage 1 did not cause a beta cutoff.
+            genQuietMoves(p, searchedTT, chk, mv, nQuiet, MAXGENMOVES - nCap);
             // Stage 2: Killers (scanned from quiet slice mv[0..nQuiet) so they aren't searched twice).
             for (int ki = 0; ki < 2; ki++) {
                 int km = killers[ply][ki];
