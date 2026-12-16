@@ -82,6 +82,7 @@ static int optPosConnected = 1; // connected-pawn bonus (inside pawnTT; included
 #endif
 struct PawnEntry {
     U64 wp, bp;
+    U64 passed;
     int16_t mgDiff, egDiff;
     uint8_t pawnFiles[2];
     uint8_t tag;
@@ -97,6 +98,7 @@ static int evaluate(const Pos &p) {
     if (!pawnsAll && !heavy && popcnt(p.bb[KNIGHT] | p.bb[BISHOP] | p.bb[6 + KNIGHT] | p.bb[6 + BISHOP]) <= 1) return 0;
     static const int mobBase[6] = {0, 4, 6, 7, 13, 0}, mobMg[6] = {0, 4, 5, 2, 1, 0}, mobEg[6] = {0, 4, 5, 4, 2, 0};
     static const int passMg[8] = {0, 2, 5, 12, 30, 60, 100, 0}, passEg[8] = {0, 8, 16, 32, 64, 110, 170, 0};
+    static const int atkW[6] = {0, 2, 2, 3, 5, 0};
 #if GM_EVAL2
     static const int outMg[8] = {0, 0, 0, 12, 22, 32, 42, 0}, outEg[8] = {0, 0, 0, 6, 11, 16, 21, 0};
     static const int thrMg[6] = {0, 14, 14, 22, 35, 0}, thrEg[6] = {0, 12, 12, 18, 28, 0};
@@ -104,6 +106,7 @@ static int evaluate(const Pos &p) {
 #endif
     int mg[2] = {p.mgNet, 0}, eg[2] = {p.egNet, 0}, ph = p.phase; // base sums maintained incrementally in addPiece/delPiece
     uint8_t pawnFiles[2] = {0, 0};
+    U64 passedPawns = 0;
     if (pawnsAll) {
         U64 pk = wp * 0x9E3779B97F4A7C15ULL ^ bp * 0xBF58476D1CE4E5B9ULL;
         pk ^= pk >> 32;
@@ -112,6 +115,7 @@ static int evaluate(const Pos &p) {
         if (pe.wp != wp || pe.bp != bp || pe.tag != tag) {
             int pmg[2] = {0, 0}, peg[2] = {0, 0};
             uint8_t pf[2] = {0, 0};
+            U64 pbb = 0;
             for (int c = 0; c < 2; c++) {
                 U64 ownP = p.bb[c * 6 + PAWN], oppP = p.bb[(c ^ 1) * 6 + PAWN];
                 U64 b = ownP;
@@ -121,6 +125,7 @@ static int evaluate(const Pos &p) {
                     if (!(passedMask[c][sq] & oppP) && !(fileMask[f] & ownP & passedMask[c][sq])) {
                         int rank = c == WHITE ? (sq >> 3) : 7 - (sq >> 3);
                         pmg[c] += passMg[rank]; peg[c] += passEg[rank];
+                        pbb |= bit(sq);
                     }
 #if GM_EVAL2
                     // EvalSplit/Positional: connected pawns.
@@ -138,7 +143,7 @@ static int evaluate(const Pos &p) {
                     if (!(adjFiles[f] & ownP)) { pmg[c] -= 10; peg[c] -= 14; }
                 }
             }
-            pe.wp = wp; pe.bp = bp;
+            pe.wp = wp; pe.bp = bp; pe.passed = pbb;
             pe.mgDiff = (int16_t)(pmg[0] - pmg[1]);
             pe.egDiff = (int16_t)(peg[0] - peg[1]);
             pe.pawnFiles[0] = pf[0]; pe.pawnFiles[1] = pf[1];
@@ -146,7 +151,13 @@ static int evaluate(const Pos &p) {
         }
         mg[0] += pe.mgDiff; eg[0] += pe.egDiff;
         pawnFiles[0] = pe.pawnFiles[0]; pawnFiles[1] = pe.pawnFiles[1];
+        passedPawns = pe.passed;
     }
+    int ksq[2] = {p.bb[KING] ? lsb(p.bb[KING]) : -1, p.bb[6 + KING] ? lsb(p.bb[6 + KING]) : -1};
+    U64 kz[2] = {0, 0};
+    if (ksq[WHITE] >= 0) kz[WHITE] = kingAtt[ksq[WHITE]] | bit(ksq[WHITE]) | (kingAtt[ksq[WHITE]] << 8);
+    if (ksq[BLACK] >= 0) kz[BLACK] = kingAtt[ksq[BLACK]] | bit(ksq[BLACK]) | (kingAtt[ksq[BLACK]] >> 8);
+    int kingAtkCnt[2] = {0, 0}, kingAtkW[2] = {0, 0};
     U64 wpAtt = ((wp & ~FILE_A) << 7) | ((wp & ~FILE_H) << 9);
     U64 bpAtt = ((bp & ~FILE_A) >> 9) | ((bp & ~FILE_H) >> 7);
     U64 enemyPawnAtt[2] = {bpAtt, wpAtt};
@@ -157,8 +168,13 @@ static int evaluate(const Pos &p) {
             while (b) {
                 int sq = poplsb(b), f = sq & 7;
                 {
-                    int cnt = popcnt(attacksOf(pt, sq, p.all) & ~p.occ[c] & ~enemyPawnAtt[c]);
+                    U64 att = attacksOf(pt, sq, p.all);
+                    int cnt = popcnt(att & ~p.occ[c] & ~enemyPawnAtt[c]);
                     mg[c] += (cnt - mobBase[pt]) * mobMg[pt]; eg[c] += (cnt - mobBase[pt]) * mobEg[pt];
+                    if (att & kz[c ^ 1]) {
+                        kingAtkCnt[c ^ 1]++;
+                        kingAtkW[c ^ 1] += atkW[pt];
+                    }
 #if GM_EVAL2
                     // EvalSplit/Positional: pawn-threat + knight outpost (see optEvalPositional).
                     if (__builtin_expect(optEvalPositional, 0)) {
@@ -194,9 +210,42 @@ static int evaluate(const Pos &p) {
         { // King adjacency term (formerly the pt==KING arm of the loop above):
           // iterate every king bit so illegal multi-king Pos sums are preserved.
             U64 kb = p.bb[c * 6 + KING];
-            while (kb) { int ksq = poplsb(kb); mg[c] += 8 * popcnt(kingAtt[ksq] & ownP); }
+            while (kb) { int ks = poplsb(kb); mg[c] += 8 * popcnt(kingAtt[ks] & ownP); }
+        }
+        if (ksq[c] >= 0) {
+            int kf = ksq[c] & 7, kr = c == WHITE ? (ksq[c] >> 3) : 7 - (ksq[c] >> 3);
+            if (kr <= 2) {
+                int fLo = kf > 0 ? kf - 1 : 0, fHi = kf < 7 ? kf + 1 : 7;
+                for (int ff = fLo; ff <= fHi; ff++) {
+                    if (!((pawnFiles[c] >> ff) & 1)) {
+                        if (!((pawnFiles[c ^ 1] >> ff) & 1)) mg[c] -= (ff == kf ? 20 : 12);
+                        else mg[c] -= (ff == kf ? 10 : 6);
+                    }
+                }
+            }
+        }
+        if (passedPawns) {
+            U64 pb = passedPawns & ownP;
+            while (pb) {
+                int sq = poplsb(pb);
+                int rank = c == WHITE ? (sq >> 3) : 7 - (sq >> 3);
+                int stopSq = sq + (c == WHITE ? 8 : -8);
+                if (stopSq >= 0 && stopSq < 64) {
+                    if (p.occ[c ^ 1] & bit(stopSq)) { mg[c] -= passMg[rank] / 3; eg[c] -= passEg[rank] / 3; }
+                    else if (p.occ[c] & bit(stopSq)) { eg[c] -= passEg[rank] / 6; }
+                    if (rank >= 3 && ksq[0] >= 0 && ksq[1] >= 0) {
+                        int dOwn = max(abs((ksq[c] & 7) - (stopSq & 7)), abs((ksq[c] >> 3) - (stopSq >> 3)));
+                        int dOpp = max(abs((ksq[c ^ 1] & 7) - (stopSq & 7)), abs((ksq[c ^ 1] >> 3) - (stopSq >> 3)));
+                        eg[c] += (dOpp * 5 - dOwn * 3) * (rank - 2);
+                    }
+                }
+                if (pawnAtt[c ^ 1][sq] & ownP) { mg[c] += rank * 2; eg[c] += rank * 4; }
+            }
         }
         if (popcnt(p.bb[c * 6 + BISHOP]) >= 2) { mg[c] += 28; eg[c] += 50; }
+    }
+    for (int c = 0; c < 2; c++) {
+        if (ksq[c] >= 0 && kingAtkCnt[c] >= 2) mg[c] -= min(kingAtkW[c] * kingAtkW[c] * 3 / 4, 250);
     }
     if (ph > 24) ph = 24;
     int score = ((mg[0] - mg[1]) * ph + (eg[0] - eg[1]) * (24 - ph)) / 24;
