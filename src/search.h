@@ -528,12 +528,12 @@ static int qsearch(Pos &p, int alpha, int beta, int ply, int chkArg, int pvQSArg
 // depth >= minDepth. stopFlag excluded structurally (search returns before the
 // gate when stopped); singular-exclusion/verification-root exclusions are moot
 // until R13/R14 land (no such flag exists yet).
-static inline bool iirEligible(bool enabled, bool pv, int ttMove, bool chk, int depth, int ply, int minDepth) {
-    return enabled && pv && ttMove == 0 && !chk && ply > 0 && depth >= minDepth;
+static inline bool iirEligible(bool enabled, bool pv, int ttMove, bool chk, int depth, int ply, int minDepth, bool cutNode = false, int excludedMove = 0) {
+    return enabled && (pv || cutNode) && !excludedMove && ttMove == 0 && !chk && ply > 0 && depth >= minDepth;
 }
 
-static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, int prevMove = 0, int chkArg = -1) {
-    pvLen[ply] = ply;
+static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, int prevMove = 0, int chkArg = -1, bool cutNode = false, int excludedMove = 0) {
+    if (!excludedMove) pvLen[ply] = ply;
     bool pv = beta - alpha > 1;
     if (ply > 0) {
         if (p.half >= 100) {
@@ -550,7 +550,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
         if (alpha >= beta) return alpha;
     }
     bool chk = chkArg >= 0 ? (bool)chkArg : inCheckP(p);
-    if (chk) depth++;
+    if (chk && !excludedMove) depth++;
     if (depth <= 0) return qsearch(p, alpha, beta, ply, chk ? 1 : 0, (beta - alpha > 1) ? 1 : 0);
     nodes++;
     if ((nodes & 2047) == 0 && (elapsedMs() > hardMs || (nodeLimit && nodes >= nodeLimit))) stopFlag = true; // S7 node limit
@@ -559,11 +559,18 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
 
     TTE &e = tt[p.key & ttMask];
     int ttMove = 0;
-    if (e.key == p.key) {
+    bool ttHit = false;
+    int ttScore = 0;
+    int ttDepth = 0;
+    uint8_t ttFlag = 0;
+    if (!excludedMove && e.key == p.key) {
+        ttHit = true;
         ttMove = e.move;
-        if (!pv && e.depth >= depth) {
-            int s = fromTT(e.score, ply);
-            if (e.flag == T_EXACT || (e.flag == T_LOWER && s >= beta) || (e.flag == T_UPPER && s <= alpha)) return s;
+        ttScore = fromTT(e.score, ply);
+        ttDepth = e.depth;
+        ttFlag = e.flag;
+        if (!pv && ttDepth >= depth) {
+            if (ttFlag == T_EXACT || (ttFlag == T_LOWER && ttScore >= beta) || (ttFlag == T_UPPER && ttScore <= alpha)) return ttScore;
         }
     }
     // Syzygy in-search WDL probe (Phase 2): ply>0 only (root handled by DTZ
@@ -574,7 +581,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
     // limit; qsearch never probes (this site is after the depth<=0 branch).
     // Stores an exact TT entry (score is ply-independent, see syzygy.h).
     // Inert when TB off (tbEnabled/optSyzygyProbeLimit gates inside).
-    if (tbEnabled && ply > 0 && depth <= optSyzygyProbeDepth) {
+    if (!excludedMove && tbEnabled && ply > 0 && depth <= optSyzygyProbeDepth) {
         int tbScore;
         if (tbProbeWdl(p, tbScore)) {
             e.key = p.key; e.move = ttMove; e.score = (int16_t)tbScore; e.depth = 100; e.flag = T_EXACT;
@@ -588,10 +595,15 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
     // separate experiment. depth-- here feeds the RFP margin and null reduction
     // below (known interaction, logged in reports/r12-iir.md). optIIRNonPV is
     // deprecated/dead: PV-tier only, no collapsed all-node form under any spin.
-    if (iirEligible(optIIR, pv, ttMove, chk, depth, ply, optIIRDepth)) depth--; // internal iterative reduction
+    if (iirEligible(optIIR, pv, ttMove, chk, depth, ply, pv ? optIIRDepth : 4, cutNode, excludedMove)) depth--; // internal iterative reduction (PV + cut-node)
     int staticEval = chk ? -INF : evaluate(p); // (S5(d) lazy-PV eval tried & reverted: paired A/B slower)
-    if (!pv && !chk && abs(beta) < MATE - MAXPLY) {
+    if (!pv && !chk && !excludedMove && abs(beta) < MATE - MAXPLY) {
         if (depth <= 6 && staticEval - optRfpMargin * depth >= beta) return staticEval; // reverse futility
+        if (depth <= 3 && abs(alpha) < MATE - MAXPLY && staticEval + 300 + 200 * depth < alpha) { // razoring
+            int v = qsearch(p, alpha, alpha + 1, ply, 0, 0);
+            if (stopFlag) return 0;
+            if (v <= alpha) return v;
+        }
         if (nullOk && depth >= 3 && staticEval >= beta && (p.occ[us] & ~(p.bb[us * 6 + PAWN] | p.bb[us * 6 + KING]))) {
             Pos q = p;
             if (q.ep >= 0) { if (epPlayable(q)) q.key ^= zEp[q.ep & 7]; q.ep = -1; } // F9: clear EP key term only if hashed
@@ -601,15 +613,15 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
 #endif
             int R = optNullRBase + depth / optNullRDepthDiv + min((staticEval - beta) / optNullEvalDiv, 3);
             histKeys[histN++] = q.key;
-            int s = -search(q, depth - 1 - R, -beta, -beta + 1, ply + 1, false, 0, 0);
+            int s = -search(q, depth - 1 - R, -beta, -beta + 1, ply + 1, false, 0, 0, !cutNode, 0);
             histN--;
             if (stopFlag) return 0;
             if (s >= beta) return s >= MATE - MAXPLY ? beta : s;
         }
     }
-    int best = -INF, bestMove = 0, legal = 0, quiets = 0, origAlpha = alpha;
+    int best = -INF, bestMove = 0, legal = 0, quiets = 0, origAlpha = alpha, multiCutVal = 0;
     int quietList[64], nq = 0; // F5 variant: penalty list stays capped at 64 (see cutoff block)
-    enum { TM_CONT = 0, TM_BETA = 1, TM_STOP = 2 };
+    enum { TM_CONT = 0, TM_BETA = 1, TM_STOP = 2, TM_MULTICUT = 3 };
     PinInfo pi; bool piInit = false;
     CheckOppInfo co; bool coInit = false;
     auto tryMove = [&](int m, int seeHint) -> int {
@@ -625,6 +637,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             for (int k = 0; k < rootFilterN; k++) if (rootFilterMoves[k] == m) { inFilter = true; break; }
             if (!inFilter) return TM_CONT;
         }
+        if (m == excludedMove) return TM_CONT;
         if (!piInit) { initPinInfo(p, pi, chk ? 1 : 0); piInit = true; }
         if (!isLegalMove(p, m, pi)) return TM_CONT;
         legal++;
@@ -654,6 +667,24 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             if (depth <= 4 && quiets >= optLmpBase + depth * depth) return TM_CONT;           // late move pruning
             if (depth <= 3 && staticEval + optFutilityBase + optFutilitySlope * depth <= alpha) return TM_CONT; // futility
         }
+        int extension = 0;
+        if (ply > 0 && m == ttMove && !excludedMove && depth >= 8 && ttHit &&
+            ttDepth >= depth - 3 && ttFlag != T_UPPER && abs(ttScore) < MATE - MAXPLY) {
+            int singularBeta = max(ttScore - 2 * depth, -MATE + MAXPLY);
+            int singularDepth = (depth - 1) / 2;
+            int seScore = search(p, singularDepth, singularBeta - 1, singularBeta, ply, false, prevMove, chk ? 1 : 0, cutNode, m);
+            if (stopFlag) { if (ply == 0 && tsTally) rootShareAcc[tsIdx] += nodes - tsBefore; return TM_STOP; }
+            if (seScore < singularBeta) {
+                extension = 1;
+            } else if (singularBeta >= beta) {
+                multiCutVal = singularBeta;
+                if (ply == 0 && tsTally) rootShareAcc[tsIdx] += nodes - tsBefore;
+                return TM_MULTICUT;
+            } else if (ttScore >= beta) {
+                extension = -1;
+            }
+        }
+        int newDepth = depth - 1 + extension;
         if (quiet) { quiets++; if (nq < 64) quietList[nq++] = m; }
         Pos q = p;
         makeMoveLegal(q, m);
@@ -663,7 +694,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
         histKeys[histN++] = q.key;
         int childChk = moveGivesCheck ? 1 : 0;
         int s;
-        if (legal == 1) s = -search(q, depth - 1, -beta, -alpha, ply + 1, true, m, childChk);
+        if (legal == 1) s = -search(q, newDepth, -beta, -alpha, ply + 1, true, m, childChk, pv ? false : !cutNode, 0);
         else {
             int r = 0;
             if (depth >= 3 && quiet && !chk) {
@@ -671,11 +702,11 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
                 if (pv) r--;
                 if (givesCheck) r--;
                 if (m == killers[ply][0] || m == killers[ply][1]) r--;
-                r = max(0, min(r, depth - 2));
+                r = max(0, min(r, max(0, newDepth - 1)));
             }
-            s = -search(q, depth - 1 - r, -alpha - 1, -alpha, ply + 1, true, m, childChk);
-            if (s > alpha && r > 0) s = -search(q, depth - 1, -alpha - 1, -alpha, ply + 1, true, m, childChk);
-            if (s > alpha && s < beta) s = -search(q, depth - 1, -beta, -alpha, ply + 1, true, m, childChk);
+            s = -search(q, newDepth - r, -alpha - 1, -alpha, ply + 1, true, m, childChk, true, 0);
+            if (s > alpha && r > 0) s = -search(q, newDepth, -alpha - 1, -alpha, ply + 1, true, m, childChk, !cutNode, 0);
+            if (s > alpha && s < beta) s = -search(q, newDepth, -beta, -alpha, ply + 1, true, m, childChk, false, 0);
         }
         histN--;
         if (stopFlag) { if (ply == 0 && tsTally) rootShareAcc[tsIdx] += nodes - tsBefore; return TM_STOP; }
@@ -683,9 +714,11 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             best = s; bestMove = m;
             if (s > alpha) {
                 alpha = s;
-                pvTable[ply][ply] = m;
-                for (int k = ply + 1; k < pvLen[ply + 1]; k++) pvTable[ply][k] = pvTable[ply + 1][k];
-                pvLen[ply] = max(pvLen[ply + 1], ply + 1);
+                if (!excludedMove) {
+                    pvTable[ply][ply] = m;
+                    for (int k = ply + 1; k < pvLen[ply + 1]; k++) pvTable[ply][k] = pvTable[ply + 1][k];
+                    pvLen[ply] = max(pvLen[ply + 1], ply + 1);
+                }
                 if (s >= beta) {
                     if (quiet) {
                         // D4 CM update (runtime-gated, always compiled; replaces #if GM_CM). NOTE for F5 owner: this single line sits inside the F5 quiet cutoff block.
@@ -725,6 +758,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             swap(mvSc[i], mvSc[bi]); swap(mv[i], mv[bi]); swap(mvSee[i], mvSee[bi]);
             int res = tryMove(mv[i], mvSee[i]);
             if (res == TM_STOP) return 0;
+            if (res == TM_MULTICUT) return multiCutVal;
             if (res == TM_BETA) break;
         }
     } else {
@@ -734,6 +768,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             searchedTT = ttMove;
             int res = tryMove(ttMove, SEE_HINT_UNKNOWN); // TT move: exempt inside tryMove by m != ttMove
             if (res == TM_STOP) return 0;
+            if (res == TM_MULTICUT) return multiCutVal;
             if (res == TM_BETA) goto done_moves;
         }
         {
@@ -765,6 +800,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
 #endif
                 int res = tryMove(m, seeHint);
                 if (res == TM_STOP) return 0;
+                if (res == TM_MULTICUT) return multiCutVal;
                 if (res == TM_BETA) goto done_moves;
             }
             // Stage 2: Killers (scanned from quiet slice mv[0..nQuiet) so they aren't searched twice).
@@ -776,6 +812,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
                         mv[i] = mv[--nQuiet];
                         int res = tryMove(km, SEE_HINT_UNKNOWN);
                         if (res == TM_STOP) return 0;
+                        if (res == TM_MULTICUT) return multiCutVal;
                         if (res == TM_BETA) goto done_moves;
                         break;
                     }
@@ -787,6 +824,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
                 swap(mvSc[i], mvSc[bi]); swap(capMv[i], capMv[bi]); swap(mvSee[i], mvSee[bi]);
                 int res = tryMove(capMv[i], mvSee[i]); // cached stage-1 SEE
                 if (res == TM_STOP) return 0;
+                if (res == TM_MULTICUT) return multiCutVal;
                 if (res == TM_BETA) goto done_moves;
             }
             // Stage 4: Remaining quiets (scored lazily only if reached, reusing mvSc).
@@ -802,19 +840,20 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
                 swap(mvSc[i], mvSc[bi]); swap(mv[i], mv[bi]);
                 int res = tryMove(mv[i], SEE_HINT_UNKNOWN);
                 if (res == TM_STOP) return 0;
+                if (res == TM_MULTICUT) return multiCutVal;
                 if (res == TM_BETA) goto done_moves;
             }
         }
     }
     done_moves:
-    if (legal == 0) return chk ? -MATE + ply : 0;
+    if (legal == 0) return excludedMove ? alpha : (chk ? -MATE + ply : 0);
     uint8_t flag = best >= beta ? T_LOWER : (best > origAlpha ? T_EXACT : T_UPPER);
     // Root-filter searches (TB DRAW / `go searchmoves`, ply 0 only) must not STORE
     // their subset-exact score/move into the shared TT: a later unfiltered search
     // reaching this position at ply>0 could cut off on a subset score. Skipping
     // the store loses only a root ordering hint (root is PV, never TT-cut).
     // rootFilterN==0 in bench/perft/TB-off => condition never fires there.
-    if (!(ply == 0 && rootFilterN > 0) && (e.key != p.key || depth >= e.depth - 2 || flag == T_EXACT)) {
+    if (!excludedMove && !(ply == 0 && rootFilterN > 0) && (e.key != p.key || depth >= e.depth - 2 || flag == T_EXACT)) {
         e.key = p.key; e.move = bestMove; e.score = (int16_t)toTT(best, ply); e.depth = (int8_t)min(depth, 100); e.flag = flag;
     }
     return best;
