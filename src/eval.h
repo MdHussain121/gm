@@ -94,7 +94,8 @@ static int evaluate(const Pos &p) {
     U64 wp = p.bb[PAWN], bp = p.bb[6 + PAWN];
     U64 pawnsAll = wp | bp;
     U64 heavy = p.bb[ROOK] | p.bb[6 + ROOK] | p.bb[QUEEN] | p.bb[6 + QUEEN];
-    if (!pawnsAll && !heavy && popcnt(p.bb[KNIGHT] | p.bb[BISHOP] | p.bb[6 + KNIGHT] | p.bb[6 + BISHOP]) <= 1) return 0;
+    U64 minors = p.bb[KNIGHT] | p.bb[BISHOP] | p.bb[6 + KNIGHT] | p.bb[6 + BISHOP];
+    if (!pawnsAll && !heavy && !(minors & (minors - 1))) return 0;
     static const int mobBase[6] = {0, 4, 6, 7, 13, 0}, mobMg[6] = {0, 4, 5, 2, 1, 0}, mobEg[6] = {0, 4, 5, 4, 2, 0};
     static const int passMg[8] = {0, 2, 5, 12, 30, 60, 100, 0}, passEg[8] = {0, 8, 16, 32, 64, 110, 170, 0};
 #if GM_EVAL2
@@ -134,7 +135,8 @@ static int evaluate(const Pos &p) {
                         if (conn) { pmg[c] += connMg[relRank]; peg[c] += connEg[relRank]; }
                     } // EvalSplit/Positional
 #endif
-                    if (popcnt(fileMask[f] & ownP) > 1) { pmg[c] -= 6; peg[c] -= 12; }
+                    U64 fp = fileMask[f] & ownP;
+                    if (fp & (fp - 1)) { pmg[c] -= 6; peg[c] -= 12; }
                     if (!(adjFiles[f] & ownP)) { pmg[c] -= 10; peg[c] -= 14; }
                 }
             }
@@ -152,12 +154,13 @@ static int evaluate(const Pos &p) {
     U64 enemyPawnAtt[2] = {bpAtt, wpAtt};
     for (int c = 0; c < 2; c++) {
         U64 ownP = p.bb[c * 6 + PAWN], oppP = p.bb[(c ^ 1) * 6 + PAWN];
+        U64 mobMask = ~(p.occ[c] | enemyPawnAtt[c]);
         for (int pt = KNIGHT; pt <= QUEEN; pt++) {
             U64 b = p.bb[c * 6 + pt];
             while (b) {
                 int sq = poplsb(b), f = sq & 7;
                 {
-                    int cnt = popcnt(attacksOf(pt, sq, p.all) & ~p.occ[c] & ~enemyPawnAtt[c]);
+                    int cnt = popcnt(attacksOf(pt, sq, p.all) & mobMask);
                     mg[c] += (cnt - mobBase[pt]) * mobMg[pt]; eg[c] += (cnt - mobBase[pt]) * mobEg[pt];
 #if GM_EVAL2
                     // EvalSplit/Positional: pawn-threat + knight outpost (see optEvalPositional).
@@ -196,7 +199,8 @@ static int evaluate(const Pos &p) {
             U64 kb = p.bb[c * 6 + KING];
             while (kb) { int ksq = poplsb(kb); mg[c] += 8 * popcnt(kingAtt[ksq] & ownP); }
         }
-        if (popcnt(p.bb[c * 6 + BISHOP]) >= 2) { mg[c] += 28; eg[c] += 50; }
+        U64 bish = p.bb[c * 6 + BISHOP];
+        if (bish & (bish - 1)) { mg[c] += 28; eg[c] += 50; }
     }
     if (ph > 24) ph = 24;
     int score = ((mg[0] - mg[1]) * ph + (eg[0] - eg[1]) * (24 - ph)) / 24;
@@ -211,27 +215,24 @@ static int evaluate(const Pos &p) {
         //     no mating net exists on one colour). Track-A handoff: the former
         //     exactly-1v1 restriction scored KBBsame-vK cp734 / KBsame-vKBBsame cp443.
         //     Exactly 1v1 opposite-colour + equal pawn counts => score *= 3/5 (drawish).
-        if (popcnt(p.bb[KNIGHT] | p.bb[6 + KNIGHT] | p.bb[ROOK] | p.bb[6 + ROOK] | p.bb[QUEEN] | p.bb[6 + QUEEN]) == 0) {
-            U64 allB = p.bb[BISHOP] | p.bb[6 + BISHOP];
-            bool sameColAll = true;
-            if (allB) {
-                int col = -1;
-                U64 bbAll = allB;
-                while (bbAll) { int bs = poplsb(bbAll); int cbit = ((bs >> 3) + (bs & 7)) & 1; if (col < 0) col = cbit; else if (cbit != col) sameColAll = false; }
-            } else sameColAll = false;
+        if (!(p.bb[KNIGHT] | p.bb[6 + KNIGHT] | p.bb[ROOK] | p.bb[6 + ROOK] | p.bb[QUEEN] | p.bb[6 + QUEEN])) {
+            U64 wB = p.bb[BISHOP], bB = p.bb[6 + BISHOP], allB = wB | bB;
+            bool sameColAll = allB && (!(allB & 0x55AA55AA55AA55AAULL) || !(allB & 0xAA55AA55AA55AA55ULL));
             if (!pawnsAll && allB && sameColAll) score = 0;
-            else if (popcnt(p.bb[BISHOP]) == 1 && popcnt(p.bb[6 + BISHOP]) == 1 && !sameColAll && popcnt(wp) == popcnt(bp)) score = score * 3 / 5;
+            else if (wB && !(wB & (wB - 1)) && bB && !(bB & (bB - 1)) && !sameColAll && popcnt(wp) == popcnt(bp)) score = score * 3 / 5;
         }
         // (a) KPK: exactly K+P vs K (3 pieces, 1 pawn, both kings present).
         //     Corner rule: rook-file pawn and defender king on its promotion square => score := 0.
         //     Front rule: defender king ahead of the pawn (same/adjacent file, pawn relRank <= 4) => score *= 3/10.
-        if (popcnt(p.all) == 3 && popcnt(pawnsAll) == 1 && popcnt(p.bb[KING]) == 1 && popcnt(p.bb[6 + KING]) == 1) {
-            if (popcnt(wp) == 1 && popcnt(bp) == 0) {
+        if (pawnsAll && !(pawnsAll & (pawnsAll - 1)) && popcnt(p.all) == 3 &&
+            p.bb[KING] && !(p.bb[KING] & (p.bb[KING] - 1)) &&
+            p.bb[6 + KING] && !(p.bb[6 + KING] & (p.bb[6 + KING] - 1))) {
+            if (wp) {
                 int ps = lsb(wp), f = ps & 7, bk = kingSq(p, BLACK);
                 bool corner = (f == 0 || f == 7) && bk == (56 + f);
                 bool inFront = (bk >> 3) > (ps >> 3) && (ps >> 3) <= 4 && (abs((bk & 7) - f) <= 1);
                 if (corner) score = 0; else if (inFront) score = score * 3 / 10;
-            } else if (popcnt(bp) == 1 && popcnt(wp) == 0) {
+            } else {
                 int ps = lsb(bp), f = ps & 7, wk = kingSq(p, WHITE);
                 bool corner = (f == 0 || f == 7) && wk == f;
                 bool inFront = (wk >> 3) < (ps >> 3) && (7 - (ps >> 3)) <= 4 && (abs((wk & 7) - f) <= 1);

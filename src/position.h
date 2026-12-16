@@ -181,7 +181,7 @@ static inline bool givesCheckMove(const Pos &p, int m, const CheckOppInfo &ci) {
         if (direct) return true;
         return (ci.dcCandidates & bit(from)) && !(lineBB[eks][from] & toBit);
     }
-    if (m & EPF) {
+    if (__builtin_expect((m & EPF) != 0, 0)) {
         int capSq = to + (us == WHITE ? -8 : 8);
         if (pawnAtt[them][eks] & toBit) return true;
         U64 occAfter = (p.all ^ bit(from) ^ bit(capSq)) | toBit;
@@ -335,7 +335,7 @@ static inline void makeMoveLegal(Pos &p, int m) {
     int pc = p.mb[from], pt = pc - us * 6, cap = p.mb[to];
     if (__builtin_expect(p.ep >= 0, 0) && (pawnAtt[them][p.ep] & p.bb[us * 6 + PAWN])) p.key ^= zEp[p.ep & 7];
     p.half++;
-    if (m & EPF) {
+    if (__builtin_expect((m & EPF) != 0, 0)) {
         int cs = to + (us == WHITE ? -8 : 8);
         int capPc = them * 6 + PAWN;
         p.bb[capPc] ^= bit(cs); p.occ[them] ^= bit(cs); p.mb[cs] = EMPTY;
@@ -353,7 +353,7 @@ static inline void makeMoveLegal(Pos &p, int m) {
     U64 fromTo = bit(from) | bit(to);
     p.occ[us] ^= fromTo;
     p.mb[from] = EMPTY;
-    if (!promo) {
+    if (__builtin_expect(!promo, 1)) {
         p.bb[pc] ^= fromTo;
         p.mb[to] = pc;
         p.key ^= zob[pc][from] ^ zob[pc][to];
@@ -369,7 +369,7 @@ static inline void makeMoveLegal(Pos &p, int m) {
         p.phase += phIncTab[promo];
         p.half = 0;
     }
-    if (m & CASF) {
+    if (__builtin_expect((m & CASF) != 0, 0)) {
         int rf = (to & 4) ? from + 3 : from - 4;
         int rt = (from + to) >> 1;
         int rPc = us * 6 + ROOK;
@@ -379,7 +379,7 @@ static inline void makeMoveLegal(Pos &p, int m) {
         p.key ^= zob[rPc][rf] ^ zob[rPc][rt];
         addNetDelta(p, us, mgT[us][ROOK][rt] - mgT[us][ROOK][rf], egT[us][ROOK][rt] - egT[us][ROOK][rf]);
     }
-    if (m & DPF) {
+    if (__builtin_expect((m & DPF) != 0, 0)) {
         p.ep = (from + to) >> 1;
         if (pawnAtt[us][p.ep] & p.bb[them * 6 + PAWN]) p.key ^= zEp[p.ep & 7];
     } else {
