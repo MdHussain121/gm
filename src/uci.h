@@ -93,8 +93,14 @@ static thread searchThread;
 // go/ponderhit/EOF) goes through stopSearch(), which sets it BEFORE join(), so a
 // waiting ponder thread always wakes, prints, and exits -- the join cannot deadlock.
 static atomic<bool> ponderRelease(false);
+static mutex ponderMtx;
+static condition_variable ponderCv;
 static void stopSearch() {
-    ponderRelease = true; // F8: release first, before stopFlag/join
+    {
+        lock_guard<mutex> lk(ponderMtx);
+        ponderRelease = true; // F8: release first, before stopFlag/join
+    }
+    ponderCv.notify_all();
     stopFlag = true; if (searchThread.joinable()) searchThread.join();
 }
 
@@ -313,16 +319,41 @@ static int instantProbeMove(const Pos &root, int &infoMateMoves, bool &infoIsMat
     return 0;
 }
 
+static inline string_view nextTok(const string &s, size_t &p) {
+    size_t n = s.size();
+    while (p < n && static_cast<unsigned char>(s[p]) <= ' ') ++p;
+    size_t start = p;
+    while (p < n && static_cast<unsigned char>(s[p]) > ' ') ++p;
+    return string_view(s.data() + start, p - start);
+}
+
+static inline bool parseLL(string_view sv, long long &out) {
+    if (sv.empty() || sv.size() >= 64) return false;
+    char buf[64];
+    memcpy(buf, sv.data(), sv.size());
+    buf[sv.size()] = '\0';
+    char *end = nullptr;
+    errno = 0;
+    long long val = strtoll(buf, &end, 10);
+    if (end == buf || errno == ERANGE) return false;
+    out = val;
+    return true;
+}
+
 static void uciLoop() {
     if (tt.empty()) ttResize(128);
     ios::sync_with_stdio(false);
     cin.tie(nullptr);
+    setvbuf(stdout, nullptr, _IOFBF, 65536);
     setFen(gamePos, START); resetHist();
     gamePly = 0; gameIsStandardStart = true;
     bookLoad(); // startup load (UCI path only; bench/perft/divide never load/probe)
     string line;
+    vector<string_view> toks;
+    toks.reserve(16);
     while (getline(cin, line)) {
-        istringstream ss(line); string cmd; ss >> cmd;
+        size_t pos = 0;
+        string_view cmd = nextTok(line, pos);
         if (cmd == "uci") {
             printf("id name GMBot 1.0\nid author Claude\noption name Hash type spin default 128 min 1 max 4096\n");
             printf("option name AspirationDelta type spin default %d min 1 max 500\n", optAspirationDelta);
@@ -416,11 +447,12 @@ static void uciLoop() {
         } else if (cmd == "setoption") {
             // Robust parse: tokens between "name" and "value" form the (possibly
             // multi-word) option name; token after "value" is the value.
-            vector<string> toks; string tk; while (ss >> tk) toks.push_back(tk);
+            toks.clear();
+            for (string_view tk; !(tk = nextTok(line, pos)).empty(); ) toks.push_back(tk);
             string name, val;
             for (size_t i = 0; i < toks.size(); i++) {
-                if (toks[i] == "name") { for (size_t j = i + 1; j < toks.size() && toks[j] != "value"; j++) { if (!name.empty()) name += " "; name += toks[j]; } }
-                else if (toks[i] == "value" && i + 1 < toks.size()) val = toks[i + 1];
+                if (toks[i] == "name") { for (size_t j = i + 1; j < toks.size() && toks[j] != "value"; j++) { if (!name.empty()) name += " "; name.append(toks[j]); } }
+                else if (toks[i] == "value" && i + 1 < toks.size()) val.assign(toks[i + 1]);
             }
             auto clampOpt = [](long long v, long long lo, long long hi) { return (int)max(lo, min(hi, v)); };
             long long v = strtoll(val.c_str(), nullptr, 10); // S7: atoi overflow on >2^31 strings is UB; strtoll saturates, then clamped
@@ -509,45 +541,54 @@ static void uciLoop() {
             // /Book
         } else if (cmd == "position") {
             stopSearch();
-            string tok; ss >> tok;
+            string_view tok = nextTok(line, pos);
             // Book gating state: root ply + standard-start flag. setFen
             // discards the FEN fullmove number, so capture the ply from the
             // FEN tokens BEFORE setFen: ply = (fullmove-1)*2 + (black to
             // move), plus one per applied move below.
             gamePly = 0; gameIsStandardStart = false;
-            if (tok == "startpos") { setFen(gamePos, START); gameIsStandardStart = true; ss >> tok; }
+            if (tok == "startpos") { setFen(gamePos, START); gameIsStandardStart = true; tok = nextTok(line, pos); }
             else if (tok == "fen") {
-                string fen; while (ss >> tok && tok != "moves") fen += tok + " ";
+                string fen;
+                string_view ftoks[6]; int nft = 0;
+                while (!(tok = nextTok(line, pos)).empty() && tok != "moves") {
+                    if (!fen.empty()) fen.push_back(' ');
+                    fen.append(tok);
+                    if (nft < 6) ftoks[nft++] = tok;
+                }
                 {
-                    vector<string> ftoks; string ft; istringstream fss(fen);
-                    while (fss >> ft) ftoks.push_back(ft);
                     // Audit A: strtoll saturates on overflow (atoi is UB there);
                     // clamp so (fullmove-1)*2 below cannot overflow int. Only
                     // feeds the book-ply gate below, where any huge value must
                     // simply read as "far past BookMaxPly" (clamp preserves that).
-                    long long fmll = ftoks.size() >= 6 ? strtoll(ftoks[5].c_str(), nullptr, 10) : 1LL;
+                    long long fmll = 1LL;
+                    if (nft >= 6) {
+                        char fbuf[64];
+                        size_t flen = min(ftoks[5].size(), sizeof(fbuf) - 1);
+                        memcpy(fbuf, ftoks[5].data(), flen);
+                        fbuf[flen] = '\0';
+                        fmll = strtoll(fbuf, nullptr, 10);
+                    }
                     int fullmove = (int)max(1LL, min(1000000LL, fmll));
-                    gamePly = (fullmove - 1) * 2 + ((ftoks.size() >= 2 && ftoks[1] == "b") ? 1 : 0);
-                    string trimmed = fen;
-                    while (!trimmed.empty() && trimmed.back() == ' ') trimmed.pop_back();
-                    gameIsStandardStart = (trimmed == START);
+                    gamePly = (fullmove - 1) * 2 + ((nft >= 2 && ftoks[1] == "b") ? 1 : 0);
+                    gameIsStandardStart = (fen == START);
                 }
                 setFen(gamePos, fen);
             }
             resetHist();
-            while (ss >> tok) { int m = parseMove(gamePos, tok); if (!m) break; applyMove(gamePos, m); gamePly++; }
+            while (!(tok = nextTok(line, pos)).empty()) { int m = parseMove(gamePos, tok); if (!m) break; applyMove(gamePos, m); gamePly++; }
         } else if (cmd == "go") {
             stopSearch();
             long long wt = -1, bt = -1, wi = 0, bi = 0, mt = -1, nodeLim = 0; int mtg = 0, depth = 0, mateLim = 0;
             bool inf = false, hasDepth = false, hasMt = false, ponder = false; // F8: `go ponder`
             searchMovesN = 0; // per-go state (previous thread joined by stopSearch() above)
             bool inSearchMoves = false;
-            string tok;
+            string_view tok;
             // Section 7 robust value reads: a missing/non-numeric value yields 0
             // (prompt legal bestmove via the floors below) instead of leaving the
             // sentinel -1 in place, which previously meant "unlimited" and hung.
-            auto getLL = [&ss](long long &v) { if (!(ss >> v)) v = 0; };
-            auto getInt = [&ss](int &v) { long long t; if (ss >> t) v = (int)max(-1000000LL, min(1000000LL, t)); else v = 0; };
+            auto getLL = [&](long long &v) { if (!parseLL(nextTok(line, pos), v)) v = 0; };
+            auto getInt = [&](int &v) { long long t; if (parseLL(nextTok(line, pos), t)) v = (int)max(-1000000LL, min(1000000LL, t)); else v = 0; };
             // `searchmoves` collection (SF convention): after the keyword, every
             // token up to the next recognized go keyword (or end of line) is a
             // candidate move. Recognized keywords end the list wherever they
@@ -557,12 +598,12 @@ static void uciLoop() {
             // number) is silently ignored and collection continues; duplicates
             // collapse. Promotions match exactly (parseMove compares moveStr,
             // incl. the promo letter, against generated legal moves).
-            auto isGoKeyword = [](const string &t) {
+            auto isGoKeyword = [](string_view t) {
                 return t == "wtime" || t == "btime" || t == "winc" || t == "binc" || t == "movetime" ||
                        t == "movestogo" || t == "depth" || t == "nodes" || t == "mate" ||
                        t == "infinite" || t == "ponder" || t == "searchmoves";
             };
-            while (ss >> tok) {
+            while (!(tok = nextTok(line, pos)).empty()) {
                 if (inSearchMoves && !isGoKeyword(tok)) {
                     int m = parseMove(gamePos, tok);
                     if (m && searchMovesN < MAXGENMOVES && !moveInSet(m, searchMovesMoves, searchMovesN)) searchMovesMoves[searchMovesN++] = m;
@@ -687,7 +728,10 @@ static void uciLoop() {
                     // early mate/trivial finish -- previously think()'s mate break or
                     // single-legal shortcut emitted a premature bestmove). stopSearch() sets
                     // ponderRelease before join() on every stop path, so this cannot deadlock.
-                    while (!ponderRelease.load()) this_thread::sleep_for(chrono::milliseconds(1));
+                    if (!ponderRelease.load()) {
+                        unique_lock<mutex> lk(ponderMtx);
+                        ponderCv.wait(lk, [] { return ponderRelease.load(); });
+                    }
                     int pm = 0;
                     if (ponder && m && pvLen[0] >= 2 && pvTable[0][0] == m) {
                         Pos after = root;
