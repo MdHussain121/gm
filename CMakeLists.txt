@@ -25,8 +25,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 option(GM_NATIVE "Build with -O3 -march=native (faster here, not portable)" OFF)
+option(GM_X86_64_V3 "Build with -O3 -march=x86-64-v3 (POPCNT/BMI2/AVX2, portable Haswell+/Zen+)" OFF)
 if(GM_NATIVE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(gm PRIVATE -O3 -march=native)
+elseif(GM_X86_64_V3 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(gm PRIVATE -O3 -march=x86-64-v3)
 else()
   if(NOT CMAKE_BUILD_TYPE)
     # Portable default (mirrors Makefile): -O3, no -march. Measured vs former
