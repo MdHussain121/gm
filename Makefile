@@ -29,9 +29,16 @@ LDFLAGS  ?= -pthread
 TB_SRC   := src/fathom/tbprobe.c
 TB_INC   := -Isrc/fathom
 TB_OBJ   := tbprobe.o
+TB_CFLAGS ?= -O2 -std=c99 -Wall
+
+ifeq ($(V3),1)
+  override CXXFLAGS += -O3 -march=x86-64-v3
+  override TB_CFLAGS := -O3 -march=x86-64-v3 -std=c99 -Wall
+endif
 
 ifeq ($(NATIVE),1)
   override CXXFLAGS += -O3 -march=native
+  override TB_CFLAGS := -O3 -march=native -std=c99 -Wall
 endif
 
 SRC := gm.cpp
@@ -65,7 +72,7 @@ endif
 all: gm$(EXEEXT)
 
 gm$(EXEEXT): $(SRC) $(HDR) $(TB_SRC)
-	$(CC) -O2 -std=c99 -Wall $(TB_INC) -c $(TB_SRC) -o $(TB_OBJ)
+	$(CC) $(TB_CFLAGS) $(TB_INC) -c $(TB_SRC) -o $(TB_OBJ)
 	$(CXX) $(CXXFLAGS) -o $@ $(SRC) $(TB_OBJ) $(LDFLAGS)
 
 clean:
@@ -92,7 +99,7 @@ bench: gm$(EXEEXT)
 # slower than plain -O3 -march=native there (paired-median +8.0% ms, 1/8 pairs
 # faster) and is deliberately NOT added to `release`.
 release:
-	$(CC) -O2 -std=c99 -Wall $(TB_INC) -c $(TB_SRC) -o $(TB_OBJ)
+	$(CC) -O3 -march=native -std=c99 -Wall $(TB_INC) -c $(TB_SRC) -o $(TB_OBJ)
 	$(CXX) -O3 -march=native -std=c++17 -Wall -Wextra -o gm_release$(EXEEXT) $(SRC) $(TB_OBJ) $(LDFLAGS)
 
 debug:
