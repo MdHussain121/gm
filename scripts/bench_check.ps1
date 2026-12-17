@@ -2,14 +2,14 @@
 # Runs `<engine> bench <Depth>` and compares the bench-signature + total-nodes
 # against expected values. Exit 0 = match, 3 = mismatch, 2 = usage/parse error.
 # Reference (study-round defaults, audit-merged main): shipped defaults
-# (QsearchTT=1, IIR=1, SeePrune=1) 0d2e6df00b24528a / 4721320.
+# (Singular+CutIIR+Razor+KingSafety+DynamicPassers) 51067052ce0f9a5d / 6880120.
 # Historical (release/opt1, 36865bc): 5c672c75f20864e3 / 5741032;
 # StagedPick=0 equivalent d14080e2358fd631 / 5302475 (release/final).
 # Override with -ExpectedSig/-ExpectedNodes for historical comparisons.
 param(
     [Parameter(Mandatory = $true)][string]$Engine,
-    [string]$ExpectedSig = "0d2e6df00b24528a",
-    [long]$ExpectedNodes = 4721320,
+    [string]$ExpectedSig = "51067052ce0f9a5d",
+    [long]$ExpectedNodes = 6880120,
     [int]$Depth = 12
 )
 $ErrorActionPreference = "Stop"
