@@ -32,8 +32,8 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 DEFAULT_EXE = str(ROOT / "tests" / "bin" / ("gm.exe" if os.name == "nt" else "gm"))
 DEFAULT_BOOK = str(ROOT / "book.bin")
-EXPECTED_BENCH_SIG = "51067052ce0f9a5d"
-EXPECTED_BENCH_NODES = "6880120"
+EXPECTED_BENCH_SIG = "52bd11a23cf308b2"
+EXPECTED_BENCH_NODES = "7192786"
 
 results = []
 

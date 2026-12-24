@@ -24,7 +24,7 @@ jobs:
           make clean
           make CXXFLAGS="-O3 -std=c++17 -Wall -Wextra -static-libgcc -static-libstdc++"
           ./gm bench 12 > bench.txt
-          grep -q "bench-signature 51067052ce0f9a5d" bench.txt
+          grep -q "bench-signature 52bd11a23cf308b2" bench.txt
           mkdir -p dist
           cp gm dist/gm-linux-x86_64
       - uses: actions/upload-artifact@v4
@@ -43,7 +43,7 @@ jobs:
           make clean
           make CXX=clang++ CXXFLAGS="-O3 -std=c++17 -Wall -Wextra"
           ./gm bench 12 > bench.txt
-          grep -q "bench-signature 51067052ce0f9a5d" bench.txt
+          grep -q "bench-signature 52bd11a23cf308b2" bench.txt
           mkdir -p dist
           cp gm dist/gm-macos-arm64
       - uses: actions/upload-artifact@v4
@@ -70,7 +70,7 @@ jobs:
           set -e
           make CXXFLAGS="-O3 -std=c++17 -Wall -Wextra -static-libgcc -static-libstdc++"
           ./gm.exe bench 12 > bench.txt
-          grep -q "bench-signature 51067052ce0f9a5d" bench.txt
+          grep -q "bench-signature 52bd11a23cf308b2" bench.txt
           mkdir -p dist
           cp gm.exe dist/gm-windows-x86_64.exe
       - uses: actions/upload-artifact@v4

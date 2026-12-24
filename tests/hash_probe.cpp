@@ -82,7 +82,9 @@ int main() {
     // Sentinel entry in the 128 MiB table: proves keep-old, not just sizes.
     size_t sidx = 12345 % tt.size();
     const U64 SENT_KEY = 0xDEADBEEFCAFEBABEULL;
-    tt[sidx] = TTE{SENT_KEY, 123456, 777, 9, T_EXACT};
+    uint64_t sentData = packTTData(123456, 777, 9, T_EXACT);
+    tt[sidx].keyXor.store(SENT_KEY ^ sentData, memory_order_relaxed);
+    tt[sidx].data.store(sentData, memory_order_relaxed);
 
     // ---- F12 failure path: absurd size, allocator refuses instantly ----
     auto tStart = chrono::steady_clock::now();
@@ -91,8 +93,12 @@ int main() {
         chrono::steady_clock::now() - tStart).count();
     bool sizeSame = tt.size() == size128;
     bool maskSame = ttMask == mask128;
-    bool sentinelOk = tt[sidx].key == SENT_KEY && tt[sidx].move == 123456 &&
-                      tt[sidx].score == 777 && tt[sidx].depth == 9 && tt[sidx].flag == T_EXACT;
+    uint64_t sd = tt[sidx].data.load(memory_order_relaxed);
+    uint64_t sk = tt[sidx].keyXor.load(memory_order_relaxed) ^ sd;
+    int sm; int16_t ss; int8_t sdep; uint8_t sf;
+    unpackTTData(sd, sm, ss, sdep, sf);
+    bool sentinelOk = sk == SENT_KEY && sm == 123456 &&
+                      ss == 777 && sdep == 9 && sf == T_EXACT;
     bool search1 = searchOk("after-absurd-resize", 3);
     bool absurdPass = baselineOk && sizeSame && maskSame && sentinelOk && search1 &&
                       absurdMs < 10000 && ttConsistent();
@@ -106,8 +112,12 @@ int main() {
                     tt.size() * sizeof(TTE) <= (size_t)1024 * 1024;
     bool search2 = searchOk("after-shrink-1MiB", 2);
     ttResize(128);
+    uint64_t rd = tt[sidx].data.load(memory_order_relaxed);
+    uint64_t rk = tt[sidx].keyXor.load(memory_order_relaxed) ^ rd;
+    int rm; int16_t rs; int8_t rdep; uint8_t rf;
+    unpackTTData(rd, rm, rs, rdep, rf);
     bool restoreOk = ttConsistent() && tt.size() == size128 && ttMask == mask128 &&
-                     tt[sidx].key == 0 && tt[sidx].move == 0;
+                     rk == 0 && rm == 0;
     bool search3 = searchOk("after-restore-128", 3);
     bool shrinkPass = shrinkOk && search2 && restoreOk && search3;
     printf("hash-shrink-restore: %s (shrinkOk=%d searchAfterShrink=%d restoreOk=%d searchAfterRestore=%d ttSize=%zu ttMask=%llu; expected: 1MiB minimal table works, 128MiB restored fresh/zeroed, searches legal)\n",

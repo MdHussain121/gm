@@ -44,7 +44,7 @@ jobs:
         run: |
           ./gm bench 12 > bench.txt
           tail -n 1 bench.txt
-          grep -q "bench-signature 51067052ce0f9a5d" bench.txt
+          grep -q "bench-signature 52bd11a23cf308b2" bench.txt
 
       - name: Behaviour gate (perft + mates)
         run: make PY=python test
@@ -55,7 +55,7 @@ jobs:
           cmake --build build -j2
           ./build/gm bench 12 > cmake-bench.txt
           tail -n 1 cmake-bench.txt
-          grep -q "bench-signature 51067052ce0f9a5d" cmake-bench.txt
+          grep -q "bench-signature 52bd11a23cf308b2" cmake-bench.txt
 
   engine-macos:
     name: Engine (macOS)
@@ -80,7 +80,7 @@ jobs:
         run: |
           ./gm bench 12 > bench.txt
           tail -n 1 bench.txt
-          grep -q "bench-signature 51067052ce0f9a5d" bench.txt
+          grep -q "bench-signature 52bd11a23cf308b2" bench.txt
           printf 'uci\nisready\nquit\n' | ./gm | grep -q "uciok"
 
       - name: Behaviour gate (perft + mates)
@@ -109,6 +109,6 @@ jobs:
           make PY=python CXXFLAGS="-O2 -std=c++17 -Wall -Wextra -Wpedantic"
           ./gm.exe bench 12 > bench.txt
           tail -n 1 bench.txt
-          grep -q "bench-signature 51067052ce0f9a5d" bench.txt
+          grep -q "bench-signature 52bd11a23cf308b2" bench.txt
           ./gm.exe perft 4 | grep -q "197281"
           printf 'uci\nisready\nquit\n' | ./gm.exe | grep -q "uciok"

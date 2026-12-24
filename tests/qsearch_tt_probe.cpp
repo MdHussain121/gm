@@ -19,7 +19,7 @@ static void resetSearchGlobals() {
     memset(killers, 0, sizeof killers);
     memset(history, 0, sizeof history);
     memset(counterMove, 0, sizeof counterMove);
-    fill(tt.begin(), tt.end(), TTE{0, 0, 0, 0, 0});
+    ttClear();
     histN = 0;
     optStagedPick = 1;
 }
@@ -60,31 +60,46 @@ int main() {
         optQsearchTT = 1; optQsearchTTUpper = 0;
         int rHi = qsearch(p, alphaHi, betaHi, 1, 0, 0);
         const TTE &hi = tt[p.key & ttMask];
-        bool hiOk = (capV > capStand) && (rHi == capV) && hi.key == p.key && hi.flag == T_LOWER && hi.depth == 0 && hi.move == 0;
+        uint64_t hiD = hi.data.load(memory_order_relaxed);
+        uint64_t hiKey = hi.keyXor.load(memory_order_relaxed) ^ hiD;
+        int hiMove; int16_t hiScore; int8_t hiDepth; uint8_t hiFlag;
+        unpackTTData(hiD, hiMove, hiScore, hiDepth, hiFlag);
+        bool hiOk = (capV > capStand) && (rHi == capV) && hiKey == p.key && hiFlag == T_LOWER && hiDepth == 0 && hiMove == 0;
         printf("evidence no-exact failhigh r=%d capV=%d capStand=%d beta=%d flag=%d depth=%d move=%d score=%d\n",
-               rHi, capV, capStand, betaHi, (int)hi.flag, (int)hi.depth, hi.move, (int)hi.score);
+               rHi, capV, capStand, betaHi, (int)hiFlag, (int)hiDepth, hiMove, (int)hiScore);
         // Fail-low mode A (Upper=0): nothing stored.
         setupPos(p, STARTFEN);
         optQsearchTT = 1; optQsearchTTUpper = 0;
         int rLoA = qsearch(p, v0 + 500, v0 + 2000, 1, 0, 0);
         const TTE &loA = tt[p.key & ttMask];
-        int loAFlag = loA.flag;
+        uint64_t loAD = loA.data.load(memory_order_relaxed);
+        int loAM; int16_t loAS; int8_t loADep; uint8_t loAFlagU;
+        unpackTTData(loAD, loAM, loAS, loADep, loAFlagU);
+        int loAFlag = loAFlagU;
         bool loAOk = (rLoA == v0) && loAFlag == 0;
         // Fail-low mode B (Upper=1): UPPER depth 0, never EXACT.
         setupPos(p, STARTFEN);
         optQsearchTT = 1; optQsearchTTUpper = 1;
         int rLoB = qsearch(p, v0 + 500, v0 + 2000, 1, 0, 0);
         const TTE &loB = tt[p.key & ttMask];
-        bool loBOk = (rLoB == v0) && loB.key == p.key && loB.flag == T_UPPER && loB.depth == 0 && loB.flag != T_EXACT;
+        uint64_t loBD = loB.data.load(memory_order_relaxed);
+        uint64_t loBKey = loB.keyXor.load(memory_order_relaxed) ^ loBD;
+        int loBM; int16_t loBScore; int8_t loBDepth; uint8_t loBFlag;
+        unpackTTData(loBD, loBM, loBScore, loBDepth, loBFlag);
+        bool loBOk = (rLoB == v0) && loBKey == p.key && loBFlag == T_UPPER && loBDepth == 0 && loBFlag != T_EXACT;
         printf("evidence no-exact faillowA r=%d flag=%d; faillowB r=%d flag=%d depth=%d score=%d\n",
-               rLoA, loAFlag, rLoB, (int)loB.flag, (int)loB.depth, (int)loB.score);
+               rLoA, loAFlag, rLoB, (int)loBFlag, (int)loBDepth, (int)loBScore);
         // Direct helper: in-window and mate-range scores store nothing.
         setupPos(p, STARTFEN);
         optQsearchTT = 1; optQsearchTTUpper = 1;
         qsTTStoreBound(p, 10, -100, 100);            // inside window
-        bool inWinOk = (tt[p.key & ttMask].flag == 0);
+        int iwM; int16_t iwS; int8_t iwDep; uint8_t iwFlag;
+        unpackTTData(tt[p.key & ttMask].data.load(memory_order_relaxed), iwM, iwS, iwDep, iwFlag);
+        bool inWinOk = (iwFlag == 0);
         qsTTStoreBound(p, MATE - 10, -INF, 100);     // mate-range fail-high
-        bool mateOk = (tt[p.key & ttMask].flag == 0);
+        int mtM; int16_t mtS; int8_t mtDep; uint8_t mtFlag;
+        unpackTTData(tt[p.key & ttMask].data.load(memory_order_relaxed), mtM, mtS, mtDep, mtFlag);
+        bool mateOk = (mtFlag == 0);
         printf("evidence no-exact inwindow-empty=%d mate-empty=%d\n", inWinOk ? 1 : 0, mateOk ? 1 : 0);
         ok1 = hiOk && loAOk && loBOk && inWinOk && mateOk;
         printf("qsearchtt-no-exact: %s (failhigh=LOWER, modeA faillow=empty, modeB faillow=UPPER, inwindow/mate=empty)\n",
@@ -100,7 +115,11 @@ int main() {
         // Seed a fitting LOWER bound (5000 >= beta=1000), depth 0.
         setupPos(p, STARTFEN);
         optQsearchTT = 1; optQsearchTTUpper = 1;
-        tt[p.key & ttMask] = TTE{p.key, 0, 5000, 0, T_LOWER};
+        {
+            uint64_t sd = packTTData(0, 5000, 0, T_LOWER);
+            tt[p.key & ttMask].keyXor.store(p.key ^ sd, memory_order_relaxed);
+            tt[p.key & ttMask].data.store(sd, memory_order_relaxed);
+        }
         long long nBefore = nodes;
         int rNarrow = qsearch(p, 0, 1000, 1, 0, 0);
         long long nNarrow = nodes - nBefore;
@@ -115,7 +134,11 @@ int main() {
         // Narrow window but seeded EXACT: probe must ignore EXACT.
         setupPos(p, STARTFEN);
         optQsearchTT = 1; optQsearchTTUpper = 1;
-        tt[p.key & ttMask] = TTE{p.key, 0, 5000, 0, T_EXACT};
+        {
+            uint64_t sd = packTTData(0, 5000, 0, T_EXACT);
+            tt[p.key & ttMask].keyXor.store(p.key ^ sd, memory_order_relaxed);
+            tt[p.key & ttMask].data.store(sd, memory_order_relaxed);
+        }
         int rExact = qsearch(p, 0, 1000, 1, 0, 0);
         bool exactOk = (rExact != 5000);
         printf("evidence no-pv narrow=%d(deltaNodes=%lld) pvExplicit=%d pvDerived=%d exactSeeded=%d v0=%d\n",
@@ -132,25 +155,40 @@ int main() {
         Pos p; setupPos(p, STARTFEN);
         optQsearchTT = 1; optQsearchTTUpper = 1;
         TTE &slot = tt[p.key & ttMask];
-        slot = TTE{p.key, 4242, 777, 5, T_EXACT}; // same-key main entry
-        qsTTStoreBound(p, 9000, 0, 1000);         // would be LOWER
-        bool sameOk = slot.key == p.key && slot.move == 4242 && slot.score == 777 &&
-                      slot.depth == 5 && slot.flag == T_EXACT;
-        slot = TTE{p.key ^ 0x123456789ULL, 4242, -777, 3, T_UPPER}; // colliding other key
-        U64 otherKey = slot.key;
+        auto seedSlot = [&](U64 k, int mv, int16_t sc, int8_t dep, uint8_t fl) {
+            uint64_t d = packTTData(mv, sc, dep, fl);
+            slot.keyXor.store(k ^ d, memory_order_relaxed);
+            slot.data.store(d, memory_order_relaxed);
+        };
+        auto readSlot = [&](U64 &k, int &mv, int16_t &sc, int8_t &dep, uint8_t &fl) {
+            uint64_t d = slot.data.load(memory_order_relaxed);
+            k = slot.keyXor.load(memory_order_relaxed) ^ d;
+            unpackTTData(d, mv, sc, dep, fl);
+        };
+        U64 sk; int smv; int16_t ssc; int8_t sdep; uint8_t sfl;
+        seedSlot(p.key, 4242, 777, 5, T_EXACT); // same-key main entry
+        qsTTStoreBound(p, 9000, 0, 1000);      // would be LOWER
+        readSlot(sk, smv, ssc, sdep, sfl);
+        bool sameOk = sk == p.key && smv == 4242 && ssc == 777 &&
+                      sdep == 5 && sfl == T_EXACT;
+        U64 otherKey = p.key ^ 0x123456789ULL;
+        seedSlot(otherKey, 4242, -777, 3, T_UPPER); // colliding other key
         qsTTStoreBound(p, 9000, 0, 1000);
-        bool diffOk = slot.key == otherKey && slot.move == 4242 && slot.score == -777 &&
-                      slot.depth == 3 && slot.flag == T_UPPER;
+        readSlot(sk, smv, ssc, sdep, sfl);
+        bool diffOk = sk == otherKey && smv == 4242 && ssc == -777 &&
+                      sdep == 3 && sfl == T_UPPER;
         // Positive controls: depth-0 QS slot and empty slot may be replaced.
-        slot = TTE{p.key ^ 0x123456789ULL, 0, 111, 0, T_LOWER};
+        seedSlot(p.key ^ 0x123456789ULL, 0, 111, 0, T_LOWER);
         qsTTStoreBound(p, 9000, 0, 1000);
-        bool qsSlotOk = slot.key == p.key && slot.score == 9000 && slot.depth == 0 && slot.flag == T_LOWER;
-        slot = TTE{0, 0, 0, 0, 0};
+        readSlot(sk, smv, ssc, sdep, sfl);
+        bool qsSlotOk = sk == p.key && ssc == 9000 && sdep == 0 && sfl == T_LOWER;
+        seedSlot(0, 0, 0, 0, 0);
         qsTTStoreBound(p, 9000, 0, 1000);
-        bool emptyOk = slot.key == p.key && slot.score == 9000 && slot.flag == T_LOWER;
+        readSlot(sk, smv, ssc, sdep, sfl);
+        bool emptyOk = sk == p.key && ssc == 9000 && sfl == T_LOWER;
         printf("evidence slot-protect same=%d diff=%d qsSlot=%d empty=%d slotScore=%d flag=%d depth=%d\n",
                sameOk ? 1 : 0, diffOk ? 1 : 0, qsSlotOk ? 1 : 0, emptyOk ? 1 : 0,
-               (int)slot.score, (int)slot.flag, (int)slot.depth);
+               (int)ssc, (int)sfl, (int)sdep);
         ok3 = sameOk && diffOk && qsSlotOk && emptyOk;
         printf("qsearchtt-slot-protection: %s (depth>0 same/other key intact; depth0/empty writable)\n",
                ok3 ? "PASS" : "FAIL");
@@ -165,14 +203,24 @@ int main() {
         int rBase = qsearch(p, -1000, 1000, 1, chk, 0);
         long long nBase = nodes;
         bool ttClean = true;
-        for (auto &e : tt) if (e.flag != 0) { ttClean = false; break; }
+        for (auto &e : tt) {
+            int em; int16_t es; int8_t edep; uint8_t efl;
+            unpackTTData(e.data.load(memory_order_relaxed), em, es, edep, efl);
+            if (efl != 0) { ttClean = false; break; }
+        }
         // Repeat with a fitting LOWER bound seeded: spin off => ignored entirely.
         setupPos(p, CAPFEN);
         optQsearchTT = 0; optQsearchTTUpper = 0;
-        tt[p.key & ttMask] = TTE{p.key, 0, 9999, 0, T_LOWER};
+        {
+            uint64_t sd = packTTData(0, 9999, 0, T_LOWER);
+            tt[p.key & ttMask].keyXor.store(p.key ^ sd, memory_order_relaxed);
+            tt[p.key & ttMask].data.store(sd, memory_order_relaxed);
+        }
         int rOff = qsearch(p, -1000, 1000, 1, chk, 0);
         long long nOff = nodes;
-        bool seedIntact = tt[p.key & ttMask].score == 9999 && tt[p.key & ttMask].flag == T_LOWER;
+        int sm; int16_t ssc; int8_t sdep; uint8_t sfl;
+        unpackTTData(tt[p.key & ttMask].data.load(memory_order_relaxed), sm, ssc, sdep, sfl);
+        bool seedIntact = ssc == 9999 && sfl == T_LOWER;
         printf("evidence off-identical base r=%d nodes=%lld ttClean=%d; seeded r=%d nodes=%lld seedIntact=%d\n",
                rBase, nBase, ttClean ? 1 : 0, rOff, nOff, seedIntact ? 1 : 0);
         ok4 = (rBase == rOff) && (nBase == nOff) && (nBase > 1) && ttClean && seedIntact;

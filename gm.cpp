@@ -93,7 +93,7 @@ int main(int argc, char **argv) {
         long long totNodes = 0, totMs = 0;
         maxDepth = depth; softMs = hardMs = 1LL << 30;
         for (int i = 0; i < npos; i++) {
-            fill(tt.begin(), tt.end(), TTE{0, 0, 0, 0, 0}); memset(history, 0, sizeof history);
+            ttClear(); memset(history, 0, sizeof history);
             Pos p; setFen(p, BENCH[i]);
             histN = 1; histKeys[0] = p.key;
             stopFlag = false; // S7: caller clears (see think()); never set under bench limits anyway

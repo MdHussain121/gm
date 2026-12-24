@@ -39,10 +39,10 @@ static inline int tbGetDtz(unsigned r) { return (int)((r >> 20) & 0xFFFu); }
 // spaces -- the existing setoption parser takes one token after "value").
 // Fathom path separator: ';' on Windows, ':' elsewhere (tbprobe.c SEP_CHAR).
 // SyzygyProbeLimit: spin 0..5, default 5; 0 = all probing off.
-// SyzygyProbeDepth: spin 0..6, default 1. IN-SEARCH semantics (documented
-// choice): probe in search() only at remaining depth <= this value (and
-// ply>0, half==0, castle==0); 0 disables in-search probing (root DTZ still
-// active). Default 1 probes just above the qsearch horizon.
+// SyzygyProbeDepth: spin 0..6, default 1. IN-SEARCH semantics (B01):
+// probe in search() at remaining depth >= this value (and ply>0, half==0,
+// castle==0); 0 disables in-search probing (root DTZ still active).
+// Default 1 probes all non-qsearch nodes on capture/pawn-push transitions.
 // Syzygy50MoveRule: spin 0..1, default 1. 1 = respect the 50-move rule at the
 // root (cursed wins / blessed losses are NOT instant-played; root search is
 // filtered instead). 0 = pure DTZ (ignore the clock).
@@ -51,7 +51,7 @@ static int optSyzygyProbeLimit = 5;
 static int optSyzygyProbeDepth = 1;
 static int optSyzygy50MoveRule = 1;
 static bool tbEnabled = false; // true only after tb_init with files found
-static long long tbProbeCount = 0, tbHitCount = 0; // diagnostics only
+static atomic<long long> tbProbeCount{0}, tbHitCount{0}; // diagnostics only
 
 // TB score scale: TB_SCORE_BASE sits far above any eval (material+PST evals
 // are O(1000s); king VAL 20000 is never scored) and clearly BELOW the mate
@@ -90,7 +90,7 @@ static inline void tbConvert(const Pos &p, TbArgs &a) {
     a.bishops = p.bb[WHITE * 6 + BISHOP] | p.bb[BLACK * 6 + BISHOP];
     a.knights = p.bb[WHITE * 6 + KNIGHT] | p.bb[BLACK * 6 + KNIGHT];
     a.pawns = p.bb[WHITE * 6 + PAWN] | p.bb[BLACK * 6 + PAWN];
-    a.rule50 = (unsigned)(p.half < 0 ? 0 : p.half);
+    a.rule50 = (unsigned)p.half;
     a.ep = (p.ep >= 0 && epPlayable(p)) ? (unsigned)p.ep : 0;
     a.turn = (p.side == WHITE);
 }
@@ -112,11 +112,11 @@ static inline bool tbProbeEligible(const Pos &p) {
 static bool tbProbeWdl(const Pos &p, int &score) {
     if (!tbProbeEligible(p) || p.half != 0) return false;
     TbArgs a; tbConvert(p, a);
-    tbProbeCount++;
+    tbProbeCount.fetch_add(1, memory_order_relaxed);
     unsigned r = tb_probe_wdl_impl(a.white, a.black, a.kings, a.queens, a.rooks,
                                    a.bishops, a.knights, a.pawns, a.ep, a.turn);
     if (r == TB_RESULT_FAILED_) return false;
-    tbHitCount++;
+    tbHitCount.fetch_add(1, memory_order_relaxed);
     int wdl = tbGetWdl(r);
     score = (wdl == TB_WDL_WIN) ? TB_SCORE_BASE
           : (wdl == TB_WDL_LOSS) ? -TB_SCORE_BASE : 0;

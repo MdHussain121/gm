@@ -1,15 +1,16 @@
 # Bench-signature gate (study round R27 process tooling).
 # Runs `<engine> bench <Depth>` and compares the bench-signature + total-nodes
 # against expected values. Exit 0 = match, 3 = mismatch, 2 = usage/parse error.
-# Reference (study-round defaults, audit-merged main): shipped defaults
-# (Singular+CutIIR+Razor+KingSafety+DynamicPassers) 51067052ce0f9a5d / 6880120.
+# Reference (current main, T01-B01 merged): shipped defaults
+# 52bd11a23cf308b2 / 7192786.
+# Historical (v1.1.0, candidate_final): 51067052ce0f9a5d / 6880120;
 # Historical (release/opt1, 36865bc): 5c672c75f20864e3 / 5741032;
 # StagedPick=0 equivalent d14080e2358fd631 / 5302475 (release/final).
 # Override with -ExpectedSig/-ExpectedNodes for historical comparisons.
 param(
     [Parameter(Mandatory = $true)][string]$Engine,
-    [string]$ExpectedSig = "51067052ce0f9a5d",
-    [long]$ExpectedNodes = 6880120,
+    [string]$ExpectedSig = "52bd11a23cf308b2",
+    [long]$ExpectedNodes = 7192786,
     [int]$Depth = 12
 )
 $ErrorActionPreference = "Stop"

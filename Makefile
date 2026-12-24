@@ -67,7 +67,7 @@ else
   EXEEXT :=
 endif
 
-.PHONY: all clean test test-quick bench release debug asan tsan
+.PHONY: all clean test test-quick bench release v3 debug asan tsan
 
 all: gm$(EXEEXT)
 
@@ -77,9 +77,9 @@ gm$(EXEEXT): $(SRC) $(HDR) $(TB_SRC)
 
 clean:
 ifeq ($(OS),Windows_NT)
-	-del /f /q gm gm.exe gm_release.exe gm_debug.exe gm_asan.exe gm_tsan.exe tbprobe.o tbprobe_asan.o tests\bin\gm.exe
+	@for %%f in (gm gm.exe gm_release.exe gm_v3.exe gm_debug.exe gm_asan.exe gm_tsan.exe tbprobe.o tbprobe_asan.o tests\bin\gm.exe) do @if exist "%%f" del /f /q "%%f"
 else
-	rm -f gm gm.exe gm_release.exe gm_debug.exe gm_asan.exe gm_tsan.exe tbprobe.o tbprobe_asan.o tests/bin/gm.exe
+	rm -f gm gm.exe gm_release.exe gm_v3.exe gm_debug.exe gm_asan.exe gm_tsan.exe tbprobe.o tbprobe_asan.o tests/bin/gm.exe
 endif
 
 test: gm$(EXEEXT)
@@ -91,16 +91,20 @@ test-quick: gm$(EXEEXT)
 bench: gm$(EXEEXT)
 	./gm$(EXEEXT) bench 12
 
-# Phase-0 targets: each writes its OWN binary name, so it never overwrites the
-# default gm$(EXEEXT) (portable -O3) or changes the default build/flags/behaviour.
-# `release` is the measured-fastest fixed-CPU build (report Section 5:
-# signature-identical, ~-7.4% ms paired vs -O2; task-flags.md paired re-measure
-# -18.2% paired-median ms vs -O2); not portable off this CPU. -flto was measured
-# slower than plain -O3 -march=native there (paired-median +8.0% ms, 1/8 pairs
-# faster) and is deliberately NOT added to `release`.
+# Phase-0 + T01 targets: each writes its OWN binary name, so it never overwrites
+# the default gm$(EXEEXT) (portable -O3) or changes the default build/flags/behaviour.
+# `release` is the measured-fastest fixed-CPU build (T01 best-of-5 bench 12:
+# 3,352,884 vs 3,170,562 NPS portable, +5.75%, signature-identical); not portable
+# off this CPU. `v3` builds `gm_v3` (-O3 -march=x86-64-v3, 3,336,624 NPS, +5.24%,
+# portable Haswell+/Zen+). PGO (2.93M NPS), PGO+LTO (2.86M NPS), and clang++
+# (2.83M NPS native, 2.74M PGO) were all measured slower and are not recommended.
 release:
 	$(CC) -O3 -march=native -std=c99 -Wall $(TB_INC) -c $(TB_SRC) -o $(TB_OBJ)
 	$(CXX) -O3 -march=native -std=c++17 -Wall -Wextra -o gm_release$(EXEEXT) $(SRC) $(TB_OBJ) $(LDFLAGS)
+
+v3:
+	$(CC) -O3 -march=x86-64-v3 -std=c99 -Wall $(TB_INC) -c $(TB_SRC) -o $(TB_OBJ)
+	$(CXX) -O3 -march=x86-64-v3 -std=c++17 -Wall -Wextra -o gm_v3$(EXEEXT) $(SRC) $(TB_OBJ) $(LDFLAGS)
 
 debug:
 	$(CC) -O0 -g -std=c99 -Wall $(TB_INC) -c $(TB_SRC) -o $(TB_OBJ)

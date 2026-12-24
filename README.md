@@ -106,6 +106,14 @@ This runs the built-in checks: move counting from known positions,
 and finding forced mates. On Windows use `mingw32-make` in place of
 `make`, with `PY=python` added if `python3` is not found.
 
+## Version comparison
+
+| Version | Playing strength | How it's different |
+| --- | --- | --- |
+| `v1.0.0` | Baseline | Initial public release: single-threaded search, staged move ordering, incremental eval, optional Polyglot book and Syzygy probing |
+| `v1.1.0` | Stronger (+65 Elo vs `v1.0.0`) | Added singular extensions, cut-node IIR, razoring, king safety, dynamic passed pawns, search/eval/movegen hotspot speedups, `x86-64-v3` build option, and lower-latency UCI handling (zero-alloc parsing, CV ponder wakeup, 64 KB stdout buffer) |
+| `v1.2.0` | Strongest (`GMBot 1.2`) | Added Lazy SMP multithreading (`Threads` 1–16 with lockless XOR TT), improved time management (`TimeMgmt`, `TimeShare`, `IterGuard`, `PhaseTime`), TT-adjusted static eval, improved history/countermove/move ordering, stronger passed-pawn evaluation, `Pos` struct packing, deferred check detection, weighted/auto-ply book mode, Syzygy probe fix with 5-man auto-load, and `v3`/`native` build targets |
+
 ## What's in this repository
 
 - `gm.cpp`, `src/` — the engine itself

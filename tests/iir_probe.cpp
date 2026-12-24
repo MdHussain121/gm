@@ -18,7 +18,7 @@ static void resetSearchGlobals() {
     memset(killers, 0, sizeof killers);
     memset(history, 0, sizeof history);
     memset(counterMove, 0, sizeof counterMove);
-    fill(tt.begin(), tt.end(), TTE{0, 0, 0, 0, 0});
+    ttClear();
     histN = 0;
 }
 
@@ -36,7 +36,9 @@ static SearchOut runSearch(const string &fen, int depth, int alpha, int beta, in
         int mv[256], n = genMoves(p, mv, false), legal = 0;
         for (int i = 0; i < n && !legal; i++) { Pos q = p; if (makeMove(q, mv[i])) legal = mv[i]; }
         TTE &e = tt[p.key & ttMask];
-        e.key = p.key; e.move = legal; e.score = 0; e.depth = 100; e.flag = T_EXACT;
+        uint64_t nd = packTTData(legal, 0, 100, T_EXACT);
+        e.keyXor.store(p.key ^ nd, memory_order_relaxed);
+        e.data.store(nd, memory_order_relaxed);
     }
     optIIR = iirOn ? 1 : 0;
     optIIRDepth = iirDepth;

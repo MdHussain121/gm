@@ -33,7 +33,7 @@ static void resetSearchGlobals() {
     memset(killers, 0, sizeof killers);
     memset(history, 0, sizeof history);
     memset(counterMove, 0, sizeof counterMove);
-    fill(tt.begin(), tt.end(), TTE{0, 0, 0, 0, 0});
+    ttClear();
     memset(pvTable, 0, sizeof pvTable);
     memset(pvLen, 0, sizeof pvLen);
     histN = 0;

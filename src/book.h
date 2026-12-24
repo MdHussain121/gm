@@ -34,15 +34,16 @@
 #include "book_random.h"
 #include <fstream>
 
-// ---- UCI options (defaults: OwnBook ON, book.bin, best move, ply<=40,
-// ---- weight>=1). Loaded in uciLoop()/playMode() only -- never on the
-// ---- bench/perft/divide paths (see gm.cpp), so bench is unaffected even
-// ---- when book.bin sits next to the binary.
+// ---- UCI options (defaults: OwnBook ON, book.bin, weighted mode, ply<=40
+// ---- scaled by TC when BookAutoPly=1, weight>=1). Loaded in uciLoop()/playMode()
+// ---- only -- never on the bench/perft/divide paths (see gm.cpp), so bench is
+// ---- unaffected even when book.bin sits next to the binary.
 static int optOwnBook = 1;
 static string optBookFile = "book.bin";
-static int optBookMode = 0; // 0 = best, 1 = weighted (BookMode combo)
+static int optBookMode = 1; // 0 = best, 1 = weighted (BookMode combo)
 static int optBookMaxPly = 40;
 static int optBookMinWeight = 1;
+static int optBookAutoPly = 1; // 1 = scale BookMaxPly by TC (capped by optBookMaxPly)
 
 // Game state for book gating, maintained by the UCI position handler and
 // ucinewgame (src/uci.h) and by playMode's move counter. gamePly = plies
@@ -190,10 +191,19 @@ static U64 bookRngCounter = 0;
 //   weighted: random choice proportional to weight among those entries,
 //     seeded from steady-clock nanoseconds ^ key ^ a call counter, so
 //     repeated probes of the same position (weighted mode) vary.
-static int bookProbeMoveEx(const Pos &p, int ply, bool isStandardStart) {
+static inline int bookMaxPlyForTc(long long tcMs) {
+    if (optBookMaxPly <= 0) return 0;
+    if (!optBookAutoPly || tcMs <= 0) return optBookMaxPly;
+    if (tcMs <= 20000) return min(optBookMaxPly, 40);
+    if (tcMs <= 120000) return min(optBookMaxPly, 28);
+    return min(optBookMaxPly, 20);
+}
+
+static int bookProbeMoveEx(const Pos &p, int ply, bool isStandardStart, int maxPlyOverride = -1) {
     if (!optOwnBook || !bookLoaded || bookEntries.empty()) return 0;
     if (!isStandardStart) return 0;
-    if (optBookMaxPly <= 0 || ply < 0 || ply > optBookMaxPly) return 0;
+    int maxPly = (maxPlyOverride >= 0) ? maxPlyOverride : optBookMaxPly;
+    if (maxPly <= 0 || ply < 0 || ply > maxPly) return 0;
     U64 key = polyglotKey(p);
     BookEntry probe{key, 0, 0, 0};
     auto range = equal_range(bookEntries.begin(), bookEntries.end(), probe,

@@ -28,7 +28,7 @@ static void resetSearchGlobals() {
     memset(killers, 0, sizeof killers);
     memset(history, 0, sizeof history);
     memset(counterMove, 0, sizeof counterMove);
-    fill(tt.begin(), tt.end(), TTE{0, 0, 0, 0, 0});
+    ttClear();
     memset(pvTable, 0, sizeof pvTable);
     memset(pvLen, 0, sizeof pvLen);
     histN = 0;
@@ -106,7 +106,7 @@ static int benchMain(int master, int quiet) {
     optStagedPick = 1; optCounterMove = 0; optIIR = 0;
     int bidx = 0;
     for (auto fen : BENCH) {
-        fill(tt.begin(), tt.end(), TTE{0, 0, 0, 0, 0}); memset(history, 0, sizeof history);
+        ttClear(); memset(history, 0, sizeof history);
         Pos p; setFen(p, fen);
         histN = 1; histKeys[0] = p.key;
         stopFlag = false;

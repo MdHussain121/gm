@@ -52,6 +52,10 @@ scripts/.match-queue.flock
 # Downloaded Syzygy tablebases (~1GB subset; tools/get_tablebases.{sh,ps1})
 /tools/tb-data/
 
+# Downloaded Stockfish binary (console auto-detects tools/stockfish/stockfish.exe;
+# re-obtain from official-stockfish/Stockfish releases -- never commit)
+/tools/stockfish/
+
 # Polyglot opening book binary (supplied by the user; not committed --
 # regeneration and checksum in data/book_report.md)
 /book.bin
@@ -89,8 +93,10 @@ budget_ledger.json
 /run_match.sh
 /launch.bat
 
-# Web panel (kept local; never published) + runtime/secrets defence-in-depth
+# Web panel + console (kept local; never published) + runtime/secrets defence-in-depth
 /panel/
+/console/
+/start_console.bat
 panel/.env*
 !panel/.env.example
 panel/data/
@@ -104,3 +110,14 @@ panel/.next/
 # Book/tool data not covered by the book.bin basename rule above
 /tools/book-data/
 *.7z
+
+# Private docs, ledgers and generated match logs/results (kept local; never published)
+/docs/
+/logs/
+/results/
+/archive/
+/AUDIT.md
+/OPTLOG.md
+/PROTOCOL.md
+/ledger.json
+/test_registry.json

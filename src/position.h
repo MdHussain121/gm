@@ -13,10 +13,11 @@ static int mgT[2][6][64], egT[2][6][64];
 static const int phIncTab[6] = {0, 1, 1, 2, 4, 0};
 struct Pos {
     U64 bb[12], occ[2], all;
-    uint8_t mb[64];
-    int side, castle, ep, half;
-    int mgNet, egNet, phase;
     U64 key;
+    uint8_t mb[64];
+    int16_t mgNet, egNet;
+    uint8_t side, castle, half, phase;
+    int8_t ep;
 };
 static inline void addPiece(Pos &p, int pc, int sq) {
     p.bb[pc] |= bit(sq); p.occ[pc / 6] |= bit(sq); p.mb[sq] = pc; p.key ^= zob[pc][sq];
@@ -298,7 +299,7 @@ static bool parseFenStrict(Pos &p, const string &fen) {
         int ef = tok[3][0] - 'a';
         char needRank = (p.side == WHITE) ? '6' : '3';
         if (ef < 0 || ef > 7 || tok[3][1] != needRank) return false;
-        p.ep = ef + (needRank - '1') * 8;
+        p.ep = (int8_t)(ef + (needRank - '1') * 8);
         if (p.mb[p.ep] != EMPTY) return false;
         int behind = ef + (p.side == WHITE ? 4 : 3) * 8;
         int pushedPc = (p.side == WHITE ? BLACK : WHITE) * 6 + PAWN;
@@ -309,7 +310,7 @@ static bool parseFenStrict(Pos &p, const string &fen) {
     // repetition-window scan that subtracts p.half), real games stay <10000
     // plies, and the clamp keeps makeMove's p.half++ and the search window
     // arithmetic far from signed overflow for adversarial FEN input.
-    p.half = hm > 1000000 ? 1000000 : hm;
+    p.half = (uint8_t)(hm > 200 ? 200 : hm);
     p.all = p.occ[0] | p.occ[1];
     // side-not-to-move king must not be in check (covers king adjacency too)
     if (attacked(p, kingSq(p, p.side ^ 1), p.side)) return false;
@@ -334,7 +335,7 @@ static inline void makeMoveLegal(Pos &p, int m) {
     int from = mfrom(m), to = mto(m), promo = mpromo(m), us = p.side, them = us ^ 1;
     int pc = p.mb[from], pt = pc - us * 6, cap = p.mb[to];
     if (__builtin_expect(p.ep >= 0, 0) && (pawnAtt[them][p.ep] & p.bb[us * 6 + PAWN])) p.key ^= zEp[p.ep & 7];
-    p.half++;
+    if (p.half < 255) p.half++;
     if (__builtin_expect((m & EPF) != 0, 0)) {
         int cs = to + (us == WHITE ? -8 : 8);
         int capPc = them * 6 + PAWN;
@@ -380,7 +381,7 @@ static inline void makeMoveLegal(Pos &p, int m) {
         addNetDelta(p, us, mgT[us][ROOK][rt] - mgT[us][ROOK][rf], egT[us][ROOK][rt] - egT[us][ROOK][rf]);
     }
     if (__builtin_expect((m & DPF) != 0, 0)) {
-        p.ep = (from + to) >> 1;
+        p.ep = (int8_t)((from + to) >> 1);
         if (pawnAtt[us][p.ep] & p.bb[them * 6 + PAWN]) p.key ^= zEp[p.ep & 7];
     } else {
         p.ep = -1;

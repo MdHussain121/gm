@@ -56,6 +56,7 @@ static int optLmpBase = 3;
 static int optDeltaMargin = 200;
 static int optTempo = 10;
 static int optThreatScale = 100; // percent; multiplies GM_EVAL2 pawn-threat penalties
+static int optPasserTune = 1;  // E03: blocked passer scaling, rook behind passer, rule of the square
 static int optMoveOverhead = 10; // ms reserved for GUI/network latency (Section 7); 10 = former hardcoded margin
 // EvalSplit (Round-2 Phase 1 Task 1a): runtime split of the GM_EVAL2 pack into
 // two independently gated groups. Time-box Step 1: EvalPositional OFF by
@@ -89,7 +90,7 @@ struct PawnEntry {
 };
 static constexpr int PAWN_TT_SIZE = 16384;
 static constexpr int PAWN_TT_MASK = PAWN_TT_SIZE - 1;
-static PawnEntry pawnTT[PAWN_TT_SIZE];
+static thread_local PawnEntry pawnTT[PAWN_TT_SIZE];
 
 static int evaluate(const Pos &p) {
     U64 wp = p.bb[PAWN], bp = p.bb[6 + PAWN];
@@ -233,16 +234,41 @@ static int evaluate(const Pos &p) {
                 int sq = poplsb(pb);
                 int rank = c == WHITE ? (sq >> 3) : 7 - (sq >> 3);
                 int stopSq = sq + (c == WHITE ? 8 : -8);
+                int f = sq & 7;
+                bool enemyBlocked = false;
                 if (stopSq >= 0 && stopSq < 64) {
-                    if (p.occ[c ^ 1] & bit(stopSq)) { mg[c] -= passMg[rank] / 3; eg[c] -= passEg[rank] / 3; }
+                    if (p.occ[c ^ 1] & bit(stopSq)) {
+                        enemyBlocked = true;
+                        mg[c] -= passMg[rank] / 3;
+                        eg[c] -= optPasserTune ? passEg[rank] / 2 : passEg[rank] / 3;
+                    }
                     else if (p.occ[c] & bit(stopSq)) { eg[c] -= passEg[rank] / 6; }
                     if (rank >= 3 && ksq[0] >= 0 && ksq[1] >= 0) {
                         int dOwn = max(abs((ksq[c] & 7) - (stopSq & 7)), abs((ksq[c] >> 3) - (stopSq >> 3)));
                         int dOpp = max(abs((ksq[c ^ 1] & 7) - (stopSq & 7)), abs((ksq[c ^ 1] >> 3) - (stopSq >> 3)));
-                        eg[c] += (dOpp * 5 - dOwn * 3) * (rank - 2);
+                        int kBonus = (dOpp * 5 - dOwn * 3) * (rank - 2);
+                        eg[c] += (optPasserTune && enemyBlocked) ? (kBonus / 2) : kBonus;
                     }
                 }
                 if (pawnAtt[c ^ 1][sq] & ownP) { mg[c] += rank * 2; eg[c] += rank * 4; }
+                if (optPasserTune) {
+                    U64 behindFile = fileMask[f] & passedMask[c ^ 1][sq];
+                    if ((p.bb[c * 6 + ROOK] | p.bb[(c ^ 1) * 6 + ROOK]) & behindFile) {
+                        U64 rAtt = rookAtt(sq, p.all) & behindFile;
+                        if (rAtt & p.bb[c * 6 + ROOK]) { mg[c] += 8 + rank * 2; eg[c] += 14 + rank * 4; }
+                        if (rAtt & p.bb[(c ^ 1) * 6 + ROOK]) { mg[c] -= 8 + rank * 2; eg[c] -= 14 + rank * 4; }
+                    }
+                    if (!heavy && !minors && ksq[0] >= 0 && ksq[1] >= 0) {
+                        U64 frontFile = fileMask[f] & passedMask[c][sq];
+                        if (!(p.occ[c] & frontFile)) {
+                            int promoSq = (c == WHITE) ? (56 + f) : f;
+                            int promoSteps = (rank == 1) ? 5 : (7 - rank);
+                            int kDist = max(abs((ksq[c ^ 1] & 7) - f), abs((ksq[c ^ 1] >> 3) - (promoSq >> 3)));
+                            int tempo = (p.side != c) ? 1 : 0;
+                            if (kDist > promoSteps + tempo) eg[c] += 350 + rank * 35;
+                        }
+                    }
+                }
             }
         }
         U64 bish = p.bb[c * 6 + BISHOP];
@@ -267,7 +293,7 @@ static int evaluate(const Pos &p) {
         if (!(p.bb[KNIGHT] | p.bb[6 + KNIGHT] | p.bb[ROOK] | p.bb[6 + ROOK] | p.bb[QUEEN] | p.bb[6 + QUEEN])) {
             U64 wB = p.bb[BISHOP], bB = p.bb[6 + BISHOP], allB = wB | bB;
             bool sameColAll = allB && (!(allB & 0x55AA55AA55AA55AAULL) || !(allB & 0xAA55AA55AA55AA55ULL));
-            if (!pawnsAll && allB && sameColAll) score = 0;
+            if (!pawnsAll && allB && sameColAll) return 0;
             else if (wB && !(wB & (wB - 1)) && bB && !(bB & (bB - 1)) && !sameColAll && popcnt(wp) == popcnt(bp)) score = score * 3 / 5;
         }
         // (a) KPK: exactly K+P vs K (3 pieces, 1 pawn, both kings present).
@@ -280,12 +306,12 @@ static int evaluate(const Pos &p) {
                 int ps = lsb(wp), f = ps & 7, bk = kingSq(p, BLACK);
                 bool corner = (f == 0 || f == 7) && bk == (56 + f);
                 bool inFront = (bk >> 3) > (ps >> 3) && (ps >> 3) <= 4 && (abs((bk & 7) - f) <= 1);
-                if (corner) score = 0; else if (inFront) score = score * 3 / 10;
+                if (corner) return 0; else if (inFront) score = score * 3 / 10;
             } else {
                 int ps = lsb(bp), f = ps & 7, wk = kingSq(p, WHITE);
                 bool corner = (f == 0 || f == 7) && wk == f;
                 bool inFront = (wk >> 3) < (ps >> 3) && (7 - (ps >> 3)) <= 4 && (abs((wk & 7) - f) <= 1);
-                if (corner) score = 0; else if (inFront) score = score * 3 / 10;
+                if (corner) return 0; else if (inFront) score = score * 3 / 10;
             }
         }
     } // EvalSplit/Endgame
