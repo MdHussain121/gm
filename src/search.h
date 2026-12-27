@@ -142,7 +142,9 @@ struct alignas(64) ThreadData {
     int pvLen[MAXPLY + 2] = {};
     int counterMove[2][64][64] = {};
     long long rootShareAcc[4096] = {}; // R26: per-iteration nodes by root move bucket
+#ifdef GM_PROBE
     long long seeEligibleCap = 0, seePrunedCap = 0, seeEligibleQuiet = 0, seePrunedQuiet = 0;
+#endif
     PawnEntry pawnTT[PAWN_TT_SIZE] = {};
 #ifdef GM_STATS
     GMStats stats;
@@ -170,15 +172,9 @@ static int (&history)[2][64][64] = mainTD.history;
 static int (&pvTable)[MAXPLY + 2][MAXPLY + 2] = mainTD.pvTable;
 static int (&pvLen)[MAXPLY + 2] = mainTD.pvLen;
 static int (&counterMove)[2][64][64] = mainTD.counterMove;
-// Section 3 flagged techniques (compile-time -DGM_SEE/-DGM_CM/-DGM_IIR; all 0 => pristine search behaviour).
+// Section 3 flagged technique (compile-time -DGM_SEE; 0 => disable SEE pruning).
 #ifndef GM_SEE
 #define GM_SEE 1
-#endif
-#ifndef GM_CM
-#define GM_CM 0 // D4: harmless legacy define kept for -D compatibility; CM paths below are runtime-gated by optCounterMove and no longer consult GM_CM (former absolute-700k tier removed).
-#endif
-#ifndef GM_IIR
-#define GM_IIR 0 // D4: harmless legacy define kept for -D compatibility; IIR below is runtime-gated by optIIR/optIIRDepth (R12 corrected PV tier; optIIRNonPV deprecated-inert) and no longer consults GM_IIR.
 #endif
 static int lmrT[64][64];
 static atomic<bool> stopFlag(false);
@@ -243,7 +239,9 @@ static int optSeePruneQuiet = 0; // B2 toggle (requires master); spec07: separat
 static int optSeeQuietSlope = 20; // cp/depth^2 (spec07 start 20, sweep range 0-60)
 static int optSeeQuietDepth = 3; // B2: prune only when depth < this (spec07 start 3, sweep {2,3,4})
 static const int SEE_HINT_UNKNOWN = 1 << 29; // tryMove hint sentinel: no cached SEE available
-static long long &seeEligibleCap = mainTD.seeEligibleCap, &seePrunedCap = mainTD.seePrunedCap, &seeEligibleQuiet = mainTD.seeEligibleQuiet, &seePrunedQuiet = mainTD.seePrunedQuiet; // R15 counters, touched only when optSeePrune
+#ifdef GM_PROBE
+static long long &seeEligibleCap = mainTD.seeEligibleCap, &seePrunedCap = mainTD.seePrunedCap, &seeEligibleQuiet = mainTD.seeEligibleQuiet, &seePrunedQuiet = mainTD.seePrunedQuiet; // R15 counters, touched only under -DGM_PROBE
+#endif
 static inline int seeCapMargin(int depth, int slope) { return slope * depth; }
 static inline bool seeCapPrune(int seeVal, int depth, int slope, int depthCap) { return depth <= depthCap && seeVal < -seeCapMargin(depth, slope); }
 static inline int seeQuietMargin(int depth, int slope) { return slope * depth * depth; }
@@ -1109,13 +1107,27 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
 #if GM_SEE
         if (optSeePrune && legal > 1 && !pv && !chk && best > -(TB_SCORE_BASE - MAXPLY) && m != ttMove) {
             if (capture && !mpromo(m) && depth <= optSeeCapDepth && !getGivesCheck()) { // B1 captures
+#ifdef GM_PROBE
                 td.seeEligibleCap++; // eligible = all gates above + margin comparison below
+#endif
                 int sv = (seeHint != SEE_HINT_UNKNOWN) ? seeHint : seeMove(p, m); // cached by picker where computed
-                if (seeCapPrune(sv, depth, optSeeCapSlope, optSeeCapDepth)) { td.seePrunedCap++; return TM_CONT; }
+                if (seeCapPrune(sv, depth, optSeeCapSlope, optSeeCapDepth)) {
+#ifdef GM_PROBE
+                    td.seePrunedCap++;
+#endif
+                    return TM_CONT;
+                }
             } else if (optSeePruneQuiet && quiet && !(m & CASF) && depth < optSeeQuietDepth && !getGivesCheck()) { // B2 quiets (skip this move only)
+#ifdef GM_PROBE
                 td.seeEligibleQuiet++;
+#endif
                 int sv = seeQuietMove(p, m); // computed here: only cost when B2 on
-                if (seeQuietPrune(sv, depth, optSeeQuietSlope, optSeeQuietDepth)) { td.seePrunedQuiet++; return TM_CONT; }
+                if (seeQuietPrune(sv, depth, optSeeQuietSlope, optSeeQuietDepth)) {
+#ifdef GM_PROBE
+                    td.seePrunedQuiet++;
+#endif
+                    return TM_CONT;
+                }
             }
         }
 #endif
