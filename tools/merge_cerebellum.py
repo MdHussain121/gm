@@ -423,7 +423,7 @@ def cmd_parse(_args):
 
 def cmd_audit(args):
     pos, cer_edges = bfs_union()
-    pool_set = set(cer_edges_as_pairs(cer_edges)) if False else set((f, u) for f, u, _ in cer_edges)
+    pool_set = set((f, u) for f, u, _ in cer_edges)
     dev_pool, max_dev_ply = deviation_pool(walks=args.walks)
     pool_set.update(dev_pool)
     pool = sorted(pool_set)
@@ -447,10 +447,6 @@ def cmd_audit(args):
     (DATA / "book3_audit.json").write_text(json.dumps(stats, indent=1), encoding="utf-8")
     print(json.dumps({k: v for k, v in stats.items() if k not in ("rows", "worst15")}, indent=1))
     print("worst:", [(r["move"], r["delta"]) for r in worst])
-
-
-def cer_edges_as_pairs(edges):  # unused helper kept for clarity
-    return [(f, u) for f, u, _ in edges]
 
 
 def eco_positions():
@@ -737,7 +733,7 @@ def cmd_merge(_args):
             "deep_drops_applied": len(meta["drops"]),
             "deep_drops_by_source": dict(collections.Counter(s for d in meta["drops"] for s in d["sources"])),
             "white_replacements_promoted": len(meta["replacements"]),
-            "white_keys_no_entry_after_deep_drop": meta["white_keys_with_no_entry_after_deep_drop"],
+            "white_keys_no_entry_after_deep_drop": meta["white_keys_with_no_entry_after_drop"],
             "suppressed_white_not_added": len(meta["suppressed"]) - len(meta["replacements"])}
     (DATA / "book3_merge.json").write_text(json.dumps(info, indent=1), encoding="utf-8")
     print(json.dumps(info, indent=1))
