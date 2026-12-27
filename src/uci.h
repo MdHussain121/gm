@@ -20,13 +20,14 @@ static Pos gamePos;
 static void resetHist() { histN = 0; histKeys[histN++] = gamePos.key; }
 static void applyMove(Pos &p, int m) {
     makeMove(p, m);
-    // Section 7 overflow guard (S1 #1): never write past histKeys. On approach,
-    // drop all but the last 128 keys (search repetition only looks back <=100
-    // plies via the halfmove clock, so recent history is what matters) and
-    // leave >=256 slots of headroom for search()'s balanced push/pop nesting
-    // (<=MAXPLY outstanding). Bench lengths never approach this: unchanged there.
-    if (histN >= (int)(sizeof(histKeys) / sizeof(histKeys[0])) - 256) {
-        memmove(histKeys, histKeys + histN - 128, 128 * sizeof(U64)); histN = 128;
+    // A-S1-05: preserve active repetition history up to halfmove clock (at least 128).
+    const int histCap = (int)(sizeof(histKeys) / sizeof(histKeys[0])) - 256;
+    if (histN >= histCap) {
+        int keep = max(128, min(histN, (int)p.half + 2));
+        if (keep < histN) {
+            memmove(histKeys, histKeys + histN - keep, (size_t)keep * sizeof(U64));
+            histN = keep;
+        }
     }
     histKeys[histN++] = p.key;
 }
@@ -54,9 +55,10 @@ static bool gameOver(const Pos &p) {
     return false;
 }
 static void playMode(int argc, char **argv) {
-    int ms = argc > 2 ? atoi(argv[2]) : 2000; int human = WHITE;
+    int ms = argc > 2 ? max(1, atoi(argv[2])) : 2000; int human = WHITE;
     if (argc > 3 && (argv[3][0] == 'b' || argv[3][0] == 'B')) human = BLACK;
     softMs = hardMs = ms; maxDepth = 64;
+    int playBookMaxPly = bookMaxPlyForTc((long long)ms * 40);
     setFen(gamePos, START); resetHist();
     bookLoad(); // console play: book is probed before think() below (by construction never in bench/perft/divide)
     int playPly = 0; // plies played from startpos (book ply gate; playMode always starts at START)
@@ -72,7 +74,7 @@ static void playMode(int argc, char **argv) {
             if (!m) { printf("Illegal move.\n"); continue; }
             applyMove(gamePos, m); playPly++;
         } else {
-            int bm = bookProbeMoveEx(gamePos, playPly, true); // playMode starts from START: standard-start gate satisfied
+            int bm = bookProbeMoveEx(gamePos, playPly, true, playBookMaxPly); // playMode starts from START: standard-start gate satisfied
             if (bm) {
                 printf("Book plays: %s\n", moveStr(bm).c_str());
                 applyMove(gamePos, bm); playPly++;
@@ -184,11 +186,16 @@ static void installRootFilter(const int *tbMoves, int tbN) {
 // Reached only via stage 4 (normal timed go && InstantMoves=1, search thread);
 // the UCI go handler's own syzygy probe covers every other non-ponder go.
 static bool tbRootFilterSet = false;
+static int tbInstantScore = 0;
+static bool tbInstantHit = false;
 static int tbDecisiveMove(const Pos &p) {
     TbRootResult tbr;
     if (!tbProbeRoot(p, tbr)) return 0;
     if (tbr.kind == 1) {
         if (searchMovesAllows(tbr.move)) {
+            tbInstantHit = true;
+            tbInstantScore = (tbr.wdl == TB_WDL_WIN || tbr.wdl == TB_WDL_CURSED_WIN) ? TB_SCORE_BASE
+                           : (tbr.wdl == TB_WDL_LOSS || tbr.wdl == TB_WDL_BLESSED_LOSS) ? -TB_SCORE_BASE : 0;
             printf("info string Syzygy root probe: wdl %d dtz %d move %s\n", tbr.wdl, tbr.dtz, moveStr(tbr.move).c_str());
             fflush(stdout);
             return tbr.move;
@@ -235,10 +242,16 @@ static int verifiedMateMove(const Pos &cur, int &mateMovesOut) {
     int expected = MATE - remaining; // winning mate score from the side to move now
     long long savedNodeLim = nodeLimit, savedSoft = softMs, savedHard = hardMs;
     int savedHistN = histN, savedPVLen[MAXPLY + 2];
-    vector<int> savedPV((MAXPLY + 2) * (MAXPLY + 2));
+    vector<int> savedPV;
+    try {
+        savedPV.resize((MAXPLY + 2) * (MAXPLY + 2));
+    } catch (...) {
+        return 0;
+    }
     memcpy(savedPV.data(), pvTable, sizeof pvTable); memcpy(savedPVLen, pvLen, sizeof pvLen);
     Pos copy = cur;
     bool savedStop = stopFlag.load(); // B1: external stop already requested (e.g. during instant stages 1-5)
+    if (savedStop || ponderRelease.load()) return 0; // A-S2-01: never clear an already-pending stop
     // The verification search must run UNRESTRICTED at ply 0 (it proves the
     // stored PV[2] mate line), so clear any root filter (searchmoves/TB)
     // for it and restore immediately after; instantProbeMove separately
@@ -247,9 +260,12 @@ static int verifiedMateMove(const Pos &cur, int &mateMovesOut) {
     for (int i = 0; i < rootFilterN; i++) savedFilter[i] = rootFilterMoves[i];
     rootFilterN = 0;
     t0 = chrono::steady_clock::now(); nodes = 0;
+    mainTD.reportedNodes.store(0, memory_order_relaxed);
+    for (auto &h : helperTDs) h->reportedNodes.store(0, memory_order_relaxed);
     auto verifyStart = t0;
     nodeLimit = optInstantVerifyNodes; softMs = hardMs = max(1LL, savedHard); stopFlag = false;
     int vs = search(copy, remaining, -INF, INF, 0, false);
+    mainTD.reportedNodes.store(mainTD.nodes, memory_order_relaxed);
     long long verifyMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - verifyStart).count();
     rootFilterN = savedFilterN;
     for (int i = 0; i < savedFilterN; i++) rootFilterMoves[i] = savedFilter[i];
@@ -259,7 +275,7 @@ static int verifiedMateMove(const Pos &cur, int &mateMovesOut) {
     // stop is witnessed by savedStop (before verification), by stopped with
     // the cap not reached, or by ponderRelease (stopSearch() stores it BEFORE
     // stopFlag on every external stop path -- see stopSearch()).
-    bool verifyCapped = stopped && nodes >= optInstantVerifyNodes;
+    bool verifyCapped = stopped && totalNodes() >= optInstantVerifyNodes;
     nodeLimit = savedNodeLim; softMs = savedSoft; hardMs = savedHard; histN = savedHistN;
     stopFlag = savedStop || ponderRelease.load() || (stopped && !verifyCapped);
     if (ponderRelease.load()) stopFlag = true; // B1 closing race: a stop racing the restore above re-raises stopFlag here (its ponderRelease store precedes its stopFlag store)
@@ -275,7 +291,7 @@ static int verifiedMateMove(const Pos &cur, int &mateMovesOut) {
 static int instantProbeMove(const Pos &root, int &infoMateMoves, bool &infoIsMate, int bookMaxPlyOverride = -1) {
     infoMateMoves = 0; infoIsMate = false; instantBookHit = false;
     if (!optInstantMoves) return 0;
-    rootFilterN = 0; tbRootFilterSet = false; // stage 4 installs a filter only on a TB hit (cleared after think)
+    rootFilterN = 0; tbRootFilterSet = false; tbInstantHit = false; tbInstantScore = 0; // stage 4 installs a filter only on a TB hit (cleared after think)
     // searchmoves: install the effective set as the root filter for the
     // think() that follows a fall-through (stage 4 intersects its TB filter
     // into it; stage 6 verification clears it temporarily, see above).
@@ -322,7 +338,7 @@ static int instantProbeMove(const Pos &root, int &infoMateMoves, bool &infoIsMat
     // Stage 6: verified mate continuation (see verifiedMateMove). Skipped
     // outright when the stored continuation move is outside the searchmoves
     // set (no verification burn); the result is membership-guarded regardless.
-    { int mm = 0, vm = 0; if (searchMovesAllows(lastMatePV[2])) vm = verifiedMateMove(root, mm); if (vm && searchMovesAllows(vm)) { infoIsMate = true; infoMateMoves = max(1, mm); return vm; } }
+    { int mm = 0, vm = 0; if (lastMatePVLen >= 3 && searchMovesAllows(lastMatePV[2])) vm = verifiedMateMove(root, mm); if (vm && searchMovesAllows(vm)) { infoIsMate = true; infoMateMoves = max(1, mm); return vm; } }
     return 0;
 }
 
@@ -351,17 +367,33 @@ static void uciLoop() {
     if (tt.empty()) ttResize(128);
     ios::sync_with_stdio(false);
     cin.tie(nullptr);
-    setvbuf(stdout, nullptr, _IOFBF, 65536);
+    if (setvbuf(stdout, nullptr, _IOFBF, 65536) != 0) {
+        // Fallback to default buffering if setvbuf fails.
+    }
     setFen(gamePos, START); resetHist();
     gamePly = 0; gameIsStandardStart = true;
+    long long initialBookTcMs = 0; // A-S9-04: tracked per game, reset on ucinewgame
     bookLoad(); // startup load (UCI path only; bench/perft/divide never load/probe)
     string line;
     vector<string_view> toks;
     toks.reserve(16);
     while (getline(cin, line)) {
+        if (line.size() > (1u << 20)) {
+            printf("info string ignored overly long input line (%zu bytes)\n", line.size());
+            fflush(stdout);
+            continue;
+        }
         size_t pos = 0;
         string_view cmd = nextTok(line, pos);
         if (cmd == "uci") {
+            static bool tbAutoInit = false;
+            if (!tbAutoInit) {
+                tbAutoInit = true;
+                if (optSyzygyPath.empty()) {
+                    string tbDir = resolveDefaultAssetPath("tools/tb-data");
+                    if (tbCountFiles(tbDir) > 0) tbSetPath(tbDir, true);
+                }
+            }
             printf("id name GMBot 1.2\nid author Claude\noption name Hash type spin default 128 min 1 max 4096\n");
             printf("option name Threads type spin default %d min 1 max 16\n", optThreads);
             printf("option name Ponder type check default %s\n", optPonder ? "true" : "false");
@@ -440,7 +472,7 @@ static void uciLoop() {
             // Syzygy (Phase 2): default OFF/empty. Path is a single token
             // (no spaces); separator ';' on Windows, ':' elsewhere.
             printf("option name SyzygyPath type string default %s\n", optSyzygyPath.c_str());
-            printf("option name SyzygyProbeLimit type spin default %d min 0 max 5\n", optSyzygyProbeLimit);
+            printf("option name SyzygyProbeLimit type spin default %d min 0 max 7\n", optSyzygyProbeLimit);
             printf("option name SyzygyProbeDepth type spin default %d min 0 max 6\n", optSyzygyProbeDepth);
             printf("option name Syzygy50MoveRule type spin default %d min 0 max 1\n", optSyzygy50MoveRule);
             // /Syzygy
@@ -448,18 +480,13 @@ static void uciLoop() {
             printf("option name InstantMoves type spin default %d min 0 max 1\n", optInstantMoves);
             printf("option name InstantVerifyNodes type spin default %d min 0 max 5000000\n", optInstantVerifyNodes);
             // Polyglot book (Phase 1): OwnBook/BookFile/BookMode/BookMaxPly/BookMinWeight/BookAutoPly.
-            printf("option name OwnBook type spin default %d min 0 max 1\n", optOwnBook);
+            printf("option name OwnBook type check default %s\n", optOwnBook ? "true" : "false");
             printf("option name BookFile type string default %s\n", optBookFile.c_str());
             printf("option name BookMode type combo default %s var best var weighted\n", optBookMode ? "weighted" : "best");
             printf("option name BookMaxPly type spin default %d min 0 max 500\n", optBookMaxPly);
             printf("option name BookMinWeight type spin default %d min 0 max 65535\n", optBookMinWeight);
             printf("option name BookAutoPly type spin default %d min 0 max 1\n", optBookAutoPly);
             printf("uciok\n");
-            static bool tbAutoInit = false;
-            if (!tbAutoInit) {
-                tbAutoInit = true;
-                if (optSyzygyPath.empty() && tbCountFiles("tools/tb-data") > 0) tbSetPath("tools/tb-data");
-            }
         } else if (cmd == "isready") { printf("readyok\n");
         } else if (cmd == "ucinewgame") {
             stopSearch(); ttClear(); memset(history, 0, sizeof history);
@@ -467,6 +494,7 @@ static void uciLoop() {
             lastMateValid = false; // Phase 3: expire verified-mate state on new game
             setFen(gamePos, START); resetHist();
             gamePly = 0; gameIsStandardStart = true;
+            initialBookTcMs = 0;
         } else if (cmd == "setoption") {
             stopSearch();
             // Robust parse: tokens between "name" and "value" form the (possibly
@@ -511,6 +539,11 @@ static void uciLoop() {
             if (name == "Ponder") {
                 if (val == "true" || val == "1") optPonder = 1;
                 else if (val == "false" || val == "0") optPonder = 0;
+            }
+            // A-S9-06: OwnBook accepts both check (true/false) and legacy spin (1/0).
+            else if (name == "OwnBook") {
+                if (val == "true" || val == "1") { optOwnBook = 1; bookLoad(); }
+                else if (val == "false" || val == "0") { optOwnBook = 0; bookLoad(); }
             }
             // Syzygy (Phase 2): stopSearch() already ran above (tb_init frees tables).
             else if (name == "SyzygyPath") tbSetPath(val);
@@ -586,7 +619,7 @@ static void uciLoop() {
                 else if (name == "SeeQuietSlope") optSeeQuietSlope = clampOpt(v, 0, 120);
                 else if (name == "SeeQuietDepth") optSeeQuietDepth = clampOpt(v, 0, 6);
                 // /SeePrune
-                else if (name == "SyzygyProbeLimit") optSyzygyProbeLimit = clampOpt(v, 0, 5);
+                else if (name == "SyzygyProbeLimit") optSyzygyProbeLimit = clampOpt(v, 0, 7);
                 else if (name == "SyzygyProbeDepth") optSyzygyProbeDepth = clampOpt(v, 0, 6);
                 else if (name == "Syzygy50MoveRule") optSyzygy50MoveRule = clampOpt(v, 0, 1);
                 // /Syzygy
@@ -594,8 +627,7 @@ static void uciLoop() {
                 else if (name == "InstantMoves") optInstantMoves = clampOpt(v, 0, 1);
                 else if (name == "InstantVerifyNodes") optInstantVerifyNodes = clampOpt(v, 0, 5000000);
                 // /InstantMoves
-                // Polyglot book: OwnBook reload after stopSearch() above.
-                else if (name == "OwnBook") { optOwnBook = clampOpt(v, 0, 1); bookLoad(); }
+                // Polyglot book: OwnBook handled above (check true/false or 1/0).
                 else if (name == "BookMaxPly") optBookMaxPly = clampOpt(v, 0, 500);
                 else if (name == "BookMinWeight") optBookMinWeight = clampOpt(v, 0, 65535);
                 else if (name == "BookAutoPly") optBookAutoPly = clampOpt(v, 0, 1);
@@ -635,10 +667,21 @@ static void uciLoop() {
                     gamePly = (fullmove - 1) * 2 + ((nft >= 2 && ftoks[1] == "b") ? 1 : 0);
                     gameIsStandardStart = (fen == START);
                 }
-                setFen(gamePos, fen);
+                if (!setFen(gamePos, fen)) {
+                    printf("info string invalid FEN, reset to startpos\n");
+                    fflush(stdout);
+                }
             }
             resetHist();
-            while (!(tok = nextTok(line, pos)).empty()) { int m = parseMove(gamePos, tok); if (!m) break; applyMove(gamePos, m); gamePly++; }
+            while (!(tok = nextTok(line, pos)).empty()) {
+                int m = parseMove(gamePos, tok);
+                if (!m) {
+                    printf("info string illegal move token ignored: %.*s\n", (int)tok.size(), tok.data());
+                    fflush(stdout);
+                    break;
+                }
+                applyMove(gamePos, m); gamePly++;
+            }
         } else if (cmd == "go") {
             stopSearch();
             long long wt = -1, bt = -1, wi = 0, bi = 0, mt = -1, nodeLim = 0; int mtg = 0, depth = 0, mateLim = 0;
@@ -702,22 +745,33 @@ static void uciLoop() {
             savedPonderSoft = savedPonderHard = 1LL << 40;
             savedPonderTsEligible = false;
             bool hasClock = hasWt || hasBt;
+            // A-S10-05: bare `go` (no limits at all) behaves like `go infinite`.
+            if (!hasMt && !hasClock && !hasDepth && nodeLim == 0 && mateLim == 0 && !ponder) inf = true;
             auto computeClock = [&](long long &outSoft, long long &outHard, bool &outTsEligible) {
                 long long t = gamePos.side == WHITE ? (hasWt ? wt : 1000) : (hasBt ? bt : 1000);
                 long long inc = gamePos.side == WHITE ? wi : bi;
                 long long tEff = max(0LL, t - optMoveOverhead); // usable budget after latency reserve
-                long long div;
-                if (mtg) div = min(mtg, 40);
-                else if (optPhaseTime) {
-                    int ph = min(24, (int)gamePos.phase);
-                    long long baseDiv = (inc == 0) ? optTimeDivSD : optTimeDiv;
-                    div = max(10LL, baseDiv * (26 + ph) / 50);
+                if (mtg == 1) {
+                    // A-S7-04: movestogo == 1 should use most of the remaining clock.
+                    outSoft = tEff * 4 / 5;
+                    outHard = max(outSoft, tEff * 9 / 10);
                 } else {
-                    div = optTimeDiv;
+                    long long div;
+                    if (mtg) div = min(mtg, 40);
+                    else if (optPhaseTime) {
+                        int ph = min(24, (int)gamePos.phase);
+                        long long baseDiv = (inc == 0) ? optTimeDivSD : optTimeDiv;
+                        div = max(10LL, baseDiv * (26 + ph) / 50);
+                    } else {
+                        div = optTimeDiv;
+                    }
+                    outSoft = tEff / div + inc * 3 / 4;
+                    // A-S7-05: allow larger share when t < inc (large-increment TC).
+                    long long softCap = (t < inc) ? (tEff * 2 / 3) : (tEff / 3);
+                    outSoft = min(outSoft, softCap);
+                    if (optPhaseTime && inc == 0 && !mtg) outHard = min(outSoft * 3, tEff / 5);
+                    else outHard = min(outSoft * 4, (t < inc) ? (tEff * 4 / 5) : (tEff * 2 / 5));
                 }
-                outSoft = tEff / div + inc * 3 / 4; outSoft = min(outSoft, tEff / 3);
-                if (optPhaseTime && inc == 0 && !mtg) outHard = min(outSoft * 3, tEff / 5);
-                else outHard = min(outSoft * 4, tEff * 2 / 5);
                 outHard = max(outHard, 5LL); outSoft = min(outSoft, outHard);
                 if (outSoft < 1) outSoft = 1;
                 if (tEff < 5) outSoft = outHard = max(1LL, min(5LL, tEff)); // low-time floor, capped at remaining clock (tEff=0 -> 1ms)
@@ -736,7 +790,9 @@ static void uciLoop() {
             else if (hasClock) {
                 long long t = gamePos.side == WHITE ? (hasWt ? wt : 1000) : (hasBt ? bt : 1000);
                 long long inc = gamePos.side == WHITE ? wi : bi;
-                bookTcMs = mtg > 0 ? (t * 40 / min(mtg, 40)) : (t + 40 * inc);
+                long long estTc = mtg > 0 ? (t * 40 / min(mtg, 40)) : (t + 40 * inc);
+                if (initialBookTcMs <= 0) initialBookTcMs = estTc;
+                bookTcMs = initialBookTcMs;
             }
             int goBookMaxPly = bookMaxPlyForTc(bookTcMs);
             Pos root = gamePos;
@@ -759,7 +815,18 @@ static void uciLoop() {
             // syzygy behaviour is kept verbatim (kind 1 instant-plays).
             rootFilterN = 0;
             bool tbInstant = false;
-            if (!ponder && !(normalTimedGo && optInstantMoves)) {
+            // A-S9-01: decouple OwnBook=1 from InstantMoves=0 on normal timed go.
+            if (normalTimedGo && !optInstantMoves && optOwnBook) {
+                int bm = bookProbeMove(gamePos, goBookMaxPly);
+                if (bm && searchMovesAllows(bm)) {
+                    printf("info string book move %s\n", moveStr(bm).c_str());
+                    printf("info depth 0 score cp 0 nodes 0 time 0 pv %s\n", moveStr(bm).c_str());
+                    printf("bestmove %s\n", moveStr(bm).c_str());
+                    fflush(stdout);
+                    tbInstant = true;
+                }
+            }
+            if (!tbInstant && !ponder && !(normalTimedGo && optInstantMoves)) {
                 TbRootResult tbr;
                 if (tbProbeRoot(gamePos, tbr)) {
                     if (tbr.kind == 1 && normalTimedGo) { // InstantMoves=0 timed: filter, do not instant-play
@@ -767,7 +834,10 @@ static void uciLoop() {
                         printf("info string Syzygy root probe: wdl %d dtz %d filtered root moves %d\n", tbr.wdl, tbr.dtz, rootFilterN);
                         fflush(stdout);
                     } else if (tbr.kind == 1 && searchMovesAllows(tbr.move)) {
+                        int tbSc = (tbr.wdl == TB_WDL_WIN || tbr.wdl == TB_WDL_CURSED_WIN) ? TB_SCORE_BASE
+                                 : (tbr.wdl == TB_WDL_LOSS || tbr.wdl == TB_WDL_BLESSED_LOSS) ? -TB_SCORE_BASE : 0;
                         printf("info string Syzygy root probe: wdl %d dtz %d move %s\n", tbr.wdl, tbr.dtz, moveStr(tbr.move).c_str());
+                        printf("info depth 0 score cp %d nodes 0 time 0 pv %s\n", tbSc, moveStr(tbr.move).c_str());
                         printf("bestmove %s\n", moveStr(tbr.move).c_str());
                         fflush(stdout);
                         tbInstant = true;
@@ -803,10 +873,11 @@ static void uciLoop() {
                     // line alone cannot distinguish stage 3 from stages 1/5).
                     if (instantBookHit) printf("info string book move %s\n", moveStr(instantMove).c_str());
                     if (instantIsMate) printf("info depth 0 score mate %d nodes 0 time 0 pv %s\n", instantMateMoves, moveStr(instantMove).c_str());
+                    else if (tbInstantHit) printf("info depth 0 score cp %d nodes 0 time 0 pv %s\n", tbInstantScore, moveStr(instantMove).c_str());
                     else printf("info depth 0 score cp 0 nodes 0 time 0 pv %s\n", moveStr(instantMove).c_str());
                     fflush(stdout);
                     m = instantMove; nodes = 0; pvLen[0] = 0;
-                    thinkScore = instantIsMate ? MATE - (2 * instantMateMoves - 1) : 0;
+                    thinkScore = instantIsMate ? MATE - (2 * instantMateMoves - 1) : (tbInstantHit ? tbInstantScore : 0);
                     rootFilterN = 0; searchMovesN = 0; // go done; drop filters (next go resets regardless)
                 } else {
                     instantStageActive = stageActive; // Phase 3 stage-7 gate: UCI timed thread only
@@ -829,9 +900,9 @@ static void uciLoop() {
                 }
                 ponderActive.store(false, memory_order_relaxed);
                 int pm = 0;
-                if ((ponder || (optPonder && !inf)) && m && pvLen[0] >= 2 && pvTable[0][0] == m) {
+                if ((ponder || (optPonder && !inf)) && m && lastCompletedPVLen >= 2 && lastCompletedPV[0] == m) {
                     Pos after = root;
-                    if (makeMove(after, m)) { int cand = pvTable[0][1]; if (cand && makeMove(after, cand)) pm = cand; }
+                    if (makeMove(after, m)) { int cand = lastCompletedPV[1]; if (cand && makeMove(after, cand)) pm = cand; }
                 }
                 if (pm) printf("bestmove %s ponder %s\n", moveStr(m).c_str(), moveStr(pm).c_str());
                 else printf("bestmove %s\n", m ? moveStr(m).c_str() : "0000");
@@ -840,7 +911,7 @@ static void uciLoop() {
             } // /if (!tbInstant)
         } else if (cmd == "ponderhit") {
             if (ponderActive.load(memory_order_acquire)) {
-                ponderHitTimeNs.store(chrono::steady_clock::now().time_since_epoch().count(), memory_order_relaxed);
+                ponderHitTimeNs.store(chrono::duration_cast<chrono::nanoseconds>(chrono::steady_clock::now().time_since_epoch()).count(), memory_order_relaxed);
                 ponderHitFlag.store(true, memory_order_release);
                 ponderActive.store(false, memory_order_relaxed);
                 {

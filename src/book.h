@@ -33,6 +33,37 @@
 // engine castle move (e1g1) during matching.
 #include "book_random.h"
 #include <fstream>
+#include <filesystem>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+// A-S9-03 / A-S8-04: resolve a relative default asset path against the
+// executable directory first, falling back to CWD.
+static inline string resolveDefaultAssetPath(const string &rel) {
+    std::error_code ec;
+    string exeDir;
+#ifdef _WIN32
+    char buf[MAX_PATH];
+    DWORD len = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) exeDir = std::filesystem::path(string(buf, len)).parent_path().string();
+#else
+    auto exePath = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec) exeDir = exePath.parent_path().string();
+#endif
+    if (!exeDir.empty()) {
+        std::filesystem::path cand = std::filesystem::path(exeDir) / rel;
+        if (std::filesystem::exists(cand, ec)) return cand.string();
+    }
+    if (std::filesystem::exists(rel, ec)) return rel;
+    return rel;
+}
 
 // ---- UCI options (defaults: OwnBook ON, book.bin, weighted mode, ply<=40
 // ---- scaled by TC when BookAutoPly=1, weight>=1). Loaded in uciLoop()/playMode()
@@ -100,9 +131,15 @@ static void bookLoad() {
         fflush(stdout);
         return;
     }
-    ifstream in(optBookFile, ios::binary | ios::ate);
+    try {
+    string loadPath = optBookFile;
+    std::error_code ec;
+    if (!std::filesystem::exists(loadPath, ec) && !std::filesystem::path(loadPath).is_absolute()) {
+        loadPath = resolveDefaultAssetPath(loadPath);
+    }
+    ifstream in(loadPath, ios::binary | ios::ate);
     if (!in) {
-        printf("info string OwnBook: cannot open book file '%s' (book disabled)\n", optBookFile.c_str());
+        printf("info string OwnBook: cannot open book file '%s' (book disabled)\n", loadPath.c_str());
         fflush(stdout);
         return;
     }
@@ -151,6 +188,12 @@ static void bookLoad() {
     bookLoaded = true;
     printf("info string OwnBook: loaded %zu entries from '%s'\n", bookEntries.size(), optBookFile.c_str());
     fflush(stdout);
+    } catch (...) {
+        vector<BookEntry>().swap(bookEntries);
+        bookLoaded = false;
+        printf("info string OwnBook: exception loading book file '%s' (book disabled)\n", optBookFile.c_str());
+        fflush(stdout);
+    }
 }
 
 // Match a raw Polyglot move against the legal moves of p (genMoves +

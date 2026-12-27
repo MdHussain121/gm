@@ -38,14 +38,14 @@ static inline int tbGetDtz(unsigned r) { return (int)((r >> 20) & 0xFFFu); }
 // SyzygyPath: string, default "". Set via UCI setoption (single token, no
 // spaces -- the existing setoption parser takes one token after "value").
 // Fathom path separator: ';' on Windows, ':' elsewhere (tbprobe.c SEP_CHAR).
-// SyzygyProbeLimit: spin 0..5, default 5; 0 = all probing off.
+// SyzygyProbeLimit: spin 0..7, default 5; 0 = all probing off.
 // SyzygyProbeDepth: spin 0..6, default 1. IN-SEARCH semantics (B01):
 // probe in search() at remaining depth >= this value (and ply>0, half==0,
-// castle==0); 0 disables in-search probing (root DTZ still active).
+// effective castle==0); 0 disables in-search probing (root DTZ still active).
 // Default 1 probes all non-qsearch nodes on capture/pawn-push transitions.
-// Syzygy50MoveRule: spin 0..1, default 1. 1 = respect the 50-move rule at the
-// root (cursed wins / blessed losses are NOT instant-played; root search is
-// filtered instead). 0 = pure DTZ (ignore the clock).
+// Syzygy50MoveRule: spin 0..1, default 1. 1 = respect the 50-move rule
+// (cursed wins / blessed losses are NOT instant-played at root; in search
+// they score 0). 0 = pure DTZ/WDL (ignore the 50-move clock).
 static string optSyzygyPath = "";
 static int optSyzygyProbeLimit = 5;
 static int optSyzygyProbeDepth = 1;
@@ -56,10 +56,13 @@ static atomic<long long> tbProbeCount{0}, tbHitCount{0}; // diagnostics only
 // TB score scale: TB_SCORE_BASE sits far above any eval (material+PST evals
 // are O(1000s); king VAL 20000 is never scored) and clearly BELOW the mate
 // reporting threshold MATE-MAXPLY = 31000-128 = 30872, so UCI prints cp, not
-// a fake mate, and TT int16 storage (+-32767) is never approached. WDL has no
-// distance, so no ply adjustment: win=+BASE, loss=-BASE, draw=0 exactly,
-// which also makes TT exact-store of probe scores ply-consistent.
+// a fake mate, and TT int16 storage (+-32767) is never approached. In search(),
+// TB WDL hits are ply-adjusted (win: +BASE-ply, loss: -BASE+ply) and returned
+// directly without poisoning the shared TT with halfmove-blind entries.
 static const int TB_SCORE_BASE = 30000;
+static inline bool isMateScore(int s) { return abs(s) > MATE - MAXPLY; }
+static inline bool isDecisiveScore(int s) { return abs(s) >= TB_SCORE_BASE - MAXPLY; }
+static inline bool isNormalScore(int s) { return abs(s) < TB_SCORE_BASE - MAXPLY; }
 
 // Root-move filter for DRAW (and rule50-cursed/blessed) roots: written by the
 // UCI `go` handler before the search thread spawns, read by search() at ply 0
@@ -99,9 +102,17 @@ static inline int tbPieceLimit() {
     if ((int)TB_LARGEST < lim) lim = (int)TB_LARGEST;
     return lim;
 }
+static inline uint8_t effectiveCastleRights(const Pos &p) {
+    uint8_t c = 0;
+    if ((p.castle & 1) && p.mb[4] == WHITE * 6 + KING && p.mb[7] == WHITE * 6 + ROOK) c |= 1;
+    if ((p.castle & 2) && p.mb[4] == WHITE * 6 + KING && p.mb[0] == WHITE * 6 + ROOK) c |= 2;
+    if ((p.castle & 4) && p.mb[60] == BLACK * 6 + KING && p.mb[63] == BLACK * 6 + ROOK) c |= 4;
+    if ((p.castle & 8) && p.mb[60] == BLACK * 6 + KING && p.mb[56] == BLACK * 6 + ROOK) c |= 8;
+    return c;
+}
 static inline bool tbProbeEligible(const Pos &p) {
     if (!tbEnabled || optSyzygyProbeLimit <= 0) return false;
-    if (p.castle != 0) return false; // Syzygy tables have no castling; Fathom rejects castle!=0
+    if (effectiveCastleRights(p) != 0) return false; // A-S1-07: ignore phantom castling rights
     int np = popcnt(p.all);
     return np >= 2 && np <= tbPieceLimit();
 }
@@ -118,8 +129,9 @@ static bool tbProbeWdl(const Pos &p, int &score) {
     if (r == TB_RESULT_FAILED_) return false;
     tbHitCount.fetch_add(1, memory_order_relaxed);
     int wdl = tbGetWdl(r);
-    score = (wdl == TB_WDL_WIN) ? TB_SCORE_BASE
-          : (wdl == TB_WDL_LOSS) ? -TB_SCORE_BASE : 0;
+    if (wdl == TB_WDL_WIN || (!optSyzygy50MoveRule && wdl == TB_WDL_CURSED_WIN)) score = TB_SCORE_BASE;
+    else if (wdl == TB_WDL_LOSS || (!optSyzygy50MoveRule && wdl == TB_WDL_BLESSED_LOSS)) score = -TB_SCORE_BASE;
+    else score = 0;
     return true;
 }
 
@@ -182,11 +194,32 @@ static bool tbProbeRoot(const Pos &p, TbRootResult &out) {
     tbHitCount++;
     out.wdl = posWdl;
     out.dtz = tbGetDtz(res);
+    auto isMateIn1 = [&](int m) -> bool {
+        Pos q = p;
+        if (!makeMove(q, m) || !inCheckP(q)) return false;
+        PinInfo pi; initPinInfo(q, pi, 1);
+        int mv[MAXGENMOVES];
+        return genLegalMoves(q, mv, false, pi) == 0;
+    };
     auto pickInstant = [&](bool wantWin, int loWdl, int hiWdl) -> bool {
         int best = -1;
+        bool bestIsMate = false;
         for (int i = 0; i < cnt; i++) {
             if (ewdl[i] < loWdl || ewdl[i] > hiWdl) continue;
-            if (best < 0 || (wantWin ? edtz[i] < edtz[best] : edtz[i] > edtz[best])) best = i;
+            if (best < 0) {
+                best = i;
+                bestIsMate = wantWin && edtz[i] == 1 && isMateIn1(emv[i]);
+                continue;
+            }
+            bool better = wantWin ? (edtz[i] < edtz[best]) : (edtz[i] > edtz[best]);
+            if (!better && wantWin && edtz[i] == 1 && edtz[best] == 1 && !bestIsMate) {
+                if (isMateIn1(emv[i])) { best = i; bestIsMate = true; }
+                continue;
+            }
+            if (better) {
+                best = i;
+                bestIsMate = wantWin && edtz[i] == 1 && isMateIn1(emv[i]);
+            }
         }
         if (best < 0) return false;
         out.kind = 1; out.move = emv[best]; out.dtz = edtz[best];
@@ -252,18 +285,16 @@ static int tbCountFiles(const string &pathStr) {
 // (Re)initialise the tablebase from a SyzygyPath value. Caller MUST have
 // stopSearch()'d (tb_init frees tables; concurrent probes would race).
 // Always prints the UCI info line; empty/<empty>/bad paths disable probing.
-static void tbSetPath(const string &pathStr) {
+static void tbSetPath(const string &pathStr, bool quiet = false) {
     optSyzygyPath = pathStr;
     if (pathStr.empty() || pathStr == "<empty>") {
         tb_init("");
         tbEnabled = false;
-        printf("info string Found 0 tablebases\n");
-        fflush(stdout);
+        if (!quiet) { printf("info string Found 0 tablebases\n"); fflush(stdout); }
         return;
     }
     tb_init(pathStr.c_str());
     int n = tbCountFiles(pathStr);
     tbEnabled = (TB_LARGEST > 0 && n > 0);
-    printf("info string Found %d tablebases\n", n);
-    fflush(stdout);
+    if (!quiet) { printf("info string Found %d tablebases\n", n); fflush(stdout); }
 }
