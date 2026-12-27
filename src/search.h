@@ -10,6 +10,7 @@ struct TTE {
     atomic<uint64_t> data;
 };
 static_assert(sizeof(TTE) == 16, "TTE must be 16 bytes");
+static_assert(atomic<uint64_t>::is_always_lock_free, "TTE atomics must be lock-free");
 enum { T_EXACT = 1, T_LOWER = 2, T_UPPER = 3 };
 static inline uint64_t packTTData(int move, int16_t score, int8_t depth, uint8_t flag) {
     return (uint64_t)(uint32_t)move
@@ -24,13 +25,15 @@ static inline void unpackTTData(uint64_t d, int &move, int16_t &score, int8_t &d
     flag  = (uint8_t)(d >> 56);
 }
 static vector<TTE> tt; static TTE *ttPtr = nullptr; static U64 ttMask = 0;
+static size_t ttSizeMB = 0;
+static bool ttDirty = false;
 static void ttClear() {
-    for (auto &e : tt) {
-        e.keyXor.store(0, memory_order_relaxed);
-        e.data.store(0, memory_order_relaxed);
-    }
+    if (!ttPtr) return;
+    memset(ttPtr, 0, tt.size() * sizeof(TTE));
+    ttDirty = false;
 }
 static void ttResize(size_t mb) {
+    if (ttPtr && mb == ttSizeMB) return;
     size_t n = 1; while (n * 2 * sizeof(TTE) <= mb * 1024 * 1024) n *= 2;
     // F12: build the new table first and swap only on success. On allocation
     // failure (bad_alloc/length_error, e.g. Hash 4096 = 4 GiB on a small-RAM
@@ -39,11 +42,9 @@ static void ttResize(size_t mb) {
     // must still answer readyok afterwards (previously uncaught -> terminate).
     try {
         vector<TTE> fresh(n);
-        for (auto &e : fresh) {
-            e.keyXor.store(0, memory_order_relaxed);
-            e.data.store(0, memory_order_relaxed);
-        }
         tt.swap(fresh); ttPtr = tt.data(); ttMask = n - 1;
+        ttSizeMB = mb;
+        ttDirty = false;
     } catch (...) {
         // Keep-old path: tt and ttMask untouched (see above).
     }
@@ -485,6 +486,7 @@ static void qsTTStoreBound(const Pos &p, int best, int origAlpha, int beta) {
     uint64_t nd = packTTData(0, (int16_t)best, 0, flag);
     e.keyXor.store(p.key ^ nd, memory_order_relaxed);
     e.data.store(nd, memory_order_relaxed);
+    if (!ttDirty) ttDirty = true;
 #ifdef GM_STATS
     if (gmStatsPtr) gmStatsPtr->qsTTStores++;
 #endif
@@ -1203,6 +1205,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             uint64_t nd = packTTData(ttMove, (int16_t)toTT(multiCutVal, ply), (int8_t)writerDepth, T_LOWER);
             ePtr->keyXor.store(p.key ^ nd, memory_order_relaxed);
             ePtr->data.store(nd, memory_order_relaxed);
+            if (!ttDirty) ttDirty = true;
         }
     };
     int mv[MAXGENMOVES], mvSc[MAXGENMOVES], mvSee[MAXGENMOVES];
@@ -1347,6 +1350,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             uint64_t nd = packTTData(bestMove, (int16_t)toTT(best, ply), (int8_t)writerDepth, flag);
             ePtr->keyXor.store(p.key ^ nd, memory_order_relaxed);
             ePtr->data.store(nd, memory_order_relaxed);
+            if (!ttDirty) ttDirty = true;
         }
     }
     return best;
