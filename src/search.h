@@ -29,7 +29,7 @@ static size_t ttSizeMB = 0;
 static bool ttDirty = false;
 static void ttClear() {
     if (!ttPtr) return;
-    memset(ttPtr, 0, tt.size() * sizeof(TTE));
+    memset(static_cast<void *>(ttPtr), 0, tt.size() * sizeof(TTE));
     ttDirty = false;
 }
 static void ttResize(size_t mb) {
