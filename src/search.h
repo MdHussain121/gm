@@ -48,8 +48,86 @@ static void ttResize(size_t mb) {
         // Keep-old path: tt and ttMask untouched (see above).
     }
 }
+// B-S9-A4: standard UCI hashfull estimate (permille 0..1000) over the first 1000 TT slots.
+static int ttHashfull() {
+    if (!ttPtr) return 0;
+    size_t cap = (size_t)ttMask + 1;
+    size_t sample = cap < 1000 ? cap : 1000;
+    int used = 0;
+    for (size_t i = 0; i < sample; i++) {
+        uint64_t d = ttPtr[i].data.load(memory_order_relaxed);
+        if ((uint8_t)(d >> 56) != 0) used++;
+    }
+    return sample ? (int)(used * 1000 / sample) : 0;
+}
 static inline int toTT(int s, int ply) { return s > TB_SCORE_BASE - MAXPLY ? s + ply : (s < -TB_SCORE_BASE + MAXPLY ? s - ply : s); }
 static inline int fromTT(int s, int ply) { return s > TB_SCORE_BASE - MAXPLY ? s - ply : (s < -TB_SCORE_BASE + MAXPLY ? s + ply : s); }
+
+#ifdef GM_STATS
+// B-S6-P5: compile-time-gated search/eval/TT instrumentation. Zero overhead when GM_STATS is undefined.
+struct GMStats {
+    // Eval calls by site
+    long long evalSearch = 0;
+    long long evalQsStandPat = 0;
+    long long evalQsOther = 0;
+    long long evalMaxPlySearch = 0;
+    long long evalMaxPlyQs = 0;
+    // Main search() staticEval TT/PV diagnostics
+    long long staticEvalSites = 0;
+    long long staticEvalPV = 0;
+    long long staticEvalTTHitAny = 0;
+    long long staticEvalTTExactTB = 0;
+    long long staticEvalTTExactMate = 0;
+    // Staged Stage-1 picked captures legality (lazy PinInfo check under GM_STATS only)
+    long long stage1PickedCaps = 0;
+    long long stage1IllegalCaps = 0;
+    // Null-move
+    long long nullAttempts = 0;
+    long long nullCutoffs = 0;
+    // PawnTT (bound via thread_local pointers in eval.h)
+    long long pawnTTProbes = 0;
+    long long pawnTTHits = 0;
+    long long pawnTTMisses = 0;
+    // Move generation / staging
+    long long genQuietCalls = 0;
+    long long stage4Entries = 0;
+    long long stage4WithQuiets = 0;
+    // Search heuristics
+    long long singularCalls = 0;
+    long long razorQsCalls = 0;
+    long long lmrAttempts = 0;
+    long long lmrResearches = 0;
+    // Qsearch
+    long long qsNodes = 0;
+    long long qsStandPatFailHigh = 0;
+    long long qsFailLow = 0;
+    long long qsTTProbes = 0;
+    long long qsTTHits = 0;
+    long long qsTTHitExact = 0;
+    long long qsTTHitLower = 0;
+    long long qsTTHitUpper = 0;
+    long long qsTTHitDepthPos = 0;
+    long long qsTTStores = 0;
+    // SEE
+    long long seeCalls = 0;
+    long long seeDepthSum = 0;
+    long long seeDepth0 = 0;
+    long long seeDepth1 = 0;
+    long long seeDepth2p = 0;
+    // Repetition scan
+    long long repScanCalls = 0;
+    long long repScanCompares = 0;
+    // Main TT
+    long long ttProbes = 0;
+    long long ttHits = 0;
+    long long ttCutoffs = 0;
+    long long ttStores = 0;
+    long long ttOverwriteSameKey = 0;
+    long long ttEvictDiffKey = 0;
+    long long ttDowngrade = 0;
+};
+static thread_local GMStats *gmStatsPtr = nullptr;
+#endif
 
 struct alignas(64) ThreadData {
     int threadId = 0;
@@ -64,7 +142,18 @@ struct alignas(64) ThreadData {
     int counterMove[2][64][64] = {};
     long long rootShareAcc[4096] = {}; // R26: per-iteration nodes by root move bucket
     long long seeEligibleCap = 0, seePrunedCap = 0, seeEligibleQuiet = 0, seePrunedQuiet = 0;
+#ifdef GM_STATS
+    GMStats stats;
+#endif
 };
+#ifdef GM_STATS
+static inline void bindGMStats(ThreadData &td) {
+    gmStatsPtr = &td.stats;
+    gmPawnTTProbesPtr = &td.stats.pawnTTProbes;
+    gmPawnTTHitsPtr = &td.stats.pawnTTHits;
+    gmPawnTTMissesPtr = &td.stats.pawnTTMisses;
+}
+#endif
 static ThreadData mainTD;
 static vector<unique_ptr<ThreadData>> helperTDs;
 static int optThreads = 1;
@@ -189,7 +278,12 @@ static inline U64 attackersOfSq(const Pos &p, int sq, U64 occ, int side) {
 static int seeMove(const Pos &p, int m) {
     int from = mfrom(m), to = mto(m), promo = mpromo(m), us = p.side;
     int victimPt = (m & EPF) ? PAWN : (p.mb[to] == EMPTY ? -1 : p.mb[to] % 6);
-    if (victimPt < 0) return promo ? VAL[promo] : 0;
+    if (victimPt < 0) {
+#ifdef GM_STATS
+        if (gmStatsPtr) { gmStatsPtr->seeCalls++; gmStatsPtr->seeDepth0++; }
+#endif
+        return promo ? VAL[promo] : 0;
+    }
     int gain[32], d = 0;
     gain[0] = VAL[victimPt] + (promo ? VAL[promo] - VAL[PAWN] : 0);
     int prevVal = promo ? VAL[promo] : VAL[p.mb[from] % 6];
@@ -222,6 +316,15 @@ static int seeMove(const Pos &p, int m) {
         occ &= ~bit(attSq);
         curSide ^= 1;
     }
+#ifdef GM_STATS
+    if (gmStatsPtr) {
+        gmStatsPtr->seeCalls++;
+        gmStatsPtr->seeDepthSum += d;
+        if (d == 0) gmStatsPtr->seeDepth0++;
+        else if (d == 1) gmStatsPtr->seeDepth1++;
+        else gmStatsPtr->seeDepth2p++;
+    }
+#endif
     while (d > 0) { gain[d - 1] = -max(-gain[d - 1], gain[d]); d--; }
     return gain[0];
 }
@@ -259,6 +362,15 @@ static int seeQuietMove(const Pos &p, int m) {
         occ &= ~bit(attSq);
         curSide ^= 1;
     }
+#ifdef GM_STATS
+    if (gmStatsPtr) {
+        gmStatsPtr->seeCalls++;
+        gmStatsPtr->seeDepthSum += d;
+        if (d == 0) gmStatsPtr->seeDepth0++;
+        else if (d == 1) gmStatsPtr->seeDepth1++;
+        else gmStatsPtr->seeDepth2p++;
+    }
+#endif
     while (d > 0) { gain[d - 1] = -max(-gain[d - 1], gain[d]); d--; }
     return gain[0];
 }
@@ -364,6 +476,9 @@ static void qsTTStoreBound(const Pos &p, int best, int origAlpha, int beta) {
     uint64_t nd = packTTData(0, (int16_t)best, 0, flag);
     e.keyXor.store(p.key ^ nd, memory_order_relaxed);
     e.data.store(nd, memory_order_relaxed);
+#ifdef GM_STATS
+    if (gmStatsPtr) gmStatsPtr->qsTTStores++;
+#endif
 }
 
 template<int Pt, bool CapsOnly, typename EmitCap, typename EmitQuiet>
@@ -587,6 +702,9 @@ static int qsearchUnstaged(Pos &p, int alpha, int beta, int ply, bool chk, int s
 
 static int qsearch(Pos &p, int alpha, int beta, int ply, int chkArg, int pvQSArg, ThreadData &td) {
     td.nodes++;
+#ifdef GM_STATS
+    td.stats.qsNodes++;
+#endif
     if ((td.nodes & 2047) == 0) {
         td.reportedNodes.store(td.nodes, memory_order_relaxed);
         if (td.threadId == 0) {
@@ -601,7 +719,12 @@ static int qsearch(Pos &p, int alpha, int beta, int ply, int chkArg, int pvQSArg
         }
     }
     if (stopFlag) return 0;
-    if (ply >= MAXPLY - 1) return evaluate(p);
+    if (ply >= MAXPLY - 1) {
+#ifdef GM_STATS
+        td.stats.evalMaxPlyQs++;
+#endif
+        return evaluate(p);
+    }
     bool chk = chkArg >= 0 ? (bool)chkArg : inCheckP(p); // search() already computed it
     if (p.half >= 100) {
         // F2: same rule as F1 -- mate at half>=100 stays mate, else draw 0.
@@ -618,12 +741,24 @@ static int qsearch(Pos &p, int alpha, int beta, int ply, int chkArg, int pvQSArg
     // R02 probe (spec 09): after half>=100, before stand-pat; only !chk && !pvQS;
     // bound-fit returns only (LOWER>=beta, UPPER<=alpha); EXACT never returned.
     if (optQsearchTT && !chk && !pvQS && ttPtr) {
+#ifdef GM_STATS
+        td.stats.qsTTProbes++;
+#endif
         const TTE &e = ttPtr[p.key & ttMask];
         uint64_t d = e.data.load(memory_order_relaxed);
         uint64_t k = e.keyXor.load(memory_order_relaxed) ^ d;
         if (k == p.key) {
             int tm; int16_t ts; int8_t td_; uint8_t tf;
             unpackTTData(d, tm, ts, td_, tf);
+#ifdef GM_STATS
+            if (tf != 0) {
+                td.stats.qsTTHits++;
+                if (tf == T_EXACT) td.stats.qsTTHitExact++;
+                else if (tf == T_LOWER) td.stats.qsTTHitLower++;
+                else if (tf == T_UPPER) td.stats.qsTTHitUpper++;
+                if (td_ > 0) td.stats.qsTTHitDepthPos++;
+            }
+#endif
             if (tf != 0 && tf != T_EXACT) {
                 int s = fromTT(ts, ply);
                 if ((tf == T_LOWER && s >= beta) || (tf == T_UPPER && s <= alpha)) return s;
@@ -631,7 +766,19 @@ static int qsearch(Pos &p, int alpha, int beta, int ply, int chkArg, int pvQSArg
         }
     }
     int stand = -INF;
-    if (!chk) { stand = evaluate(p); if (stand >= beta) return stand; if (stand > alpha) alpha = stand; }
+    if (!chk) {
+#ifdef GM_STATS
+        td.stats.evalQsStandPat++;
+#endif
+        stand = evaluate(p);
+        if (stand >= beta) {
+#ifdef GM_STATS
+            td.stats.qsStandPatFailHigh++;
+#endif
+            return stand;
+        }
+        if (stand > alpha) alpha = stand;
+    }
     PinInfo pi; bool piInit = false;
     CheckOppInfo coqs; bool coqsInit = false;
     int best = chk ? -INF : stand, legal = 0;
@@ -685,6 +832,9 @@ static int qsearch(Pos &p, int alpha, int beta, int ply, int chkArg, int pvQSArg
         }
     }
     if (chk && legal == 0) return -MATE + ply;
+#ifdef GM_STATS
+    if (!chk && best <= origAlpha) td.stats.qsFailLow++;
+#endif
     if (!chk) qsTTStoreBound(p, best, origAlpha, beta); // R02 exit store (helper gates bound/mode/protection)
     return best;
 }
@@ -730,7 +880,15 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             return 0;
         }
         if (p.half >= 4) {
-            for (int i = td.histN - 3; i >= 0 && i >= td.histN - 1 - p.half; i -= 2) if (td.histKeys[i] == p.key) return 0;
+#ifdef GM_STATS
+            td.stats.repScanCalls++;
+#endif
+            for (int i = td.histN - 3; i >= 0 && i >= td.histN - 1 - p.half; i -= 2) {
+#ifdef GM_STATS
+                td.stats.repScanCompares++;
+#endif
+                if (td.histKeys[i] == p.key) return 0;
+            }
         }
         alpha = max(alpha, -MATE + ply); beta = min(beta, MATE - ply - 1);
         if (alpha >= beta) return alpha;
@@ -753,7 +911,12 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
         }
     }
     if (stopFlag) return 0;
-    if (ply >= MAXPLY - 1) return evaluate(p);
+    if (ply >= MAXPLY - 1) {
+#ifdef GM_STATS
+        td.stats.evalMaxPlySearch++;
+#endif
+        return evaluate(p);
+    }
 
     TTE &e = ttPtr[p.key & ttMask];
     int ttMove = 0;
@@ -762,18 +925,29 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
     int ttDepth = 0;
     uint8_t ttFlag = 0;
     if (!excludedMove) {
+#ifdef GM_STATS
+        td.stats.ttProbes++;
+#endif
         uint64_t d = e.data.load(memory_order_relaxed);
         uint64_t k = e.keyXor.load(memory_order_relaxed) ^ d;
         int tm; int16_t ts; int8_t td_; uint8_t tf;
         unpackTTData(d, tm, ts, td_, tf);
         if (k == p.key && tf != 0) {
+#ifdef GM_STATS
+            td.stats.ttHits++;
+#endif
             ttHit = true;
             ttMove = tm;
             ttScore = fromTT(ts, ply);
             ttDepth = td_;
             ttFlag = tf;
             if (!pv && ttDepth >= depth) {
-                if (ttFlag == T_EXACT || (ttFlag == T_LOWER && ttScore >= beta) || (ttFlag == T_UPPER && ttScore <= alpha)) return ttScore;
+                if (ttFlag == T_EXACT || (ttFlag == T_LOWER && ttScore >= beta) || (ttFlag == T_UPPER && ttScore <= alpha)) {
+#ifdef GM_STATS
+                    td.stats.ttCutoffs++;
+#endif
+                    return ttScore;
+                }
             }
         }
     }
@@ -804,6 +978,20 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
     // reduction below (known interaction, logged in reports/r12-iir.md).
     // optIIRNonPV is deprecated/inert (kept registered for UCI compatibility).
     if (iirEligible(optIIR, pv, ttMove, chk, depth, ply, pv ? optIIRDepth : 4, cutNode, excludedMove)) depth--; // internal iterative reduction (PV + cut-node)
+#ifdef GM_STATS
+    if (!chk) {
+        td.stats.evalSearch++;
+        td.stats.staticEvalSites++;
+        if (pv) td.stats.staticEvalPV++;
+        if (ttHit) {
+            td.stats.staticEvalTTHitAny++;
+            if (ttFlag == T_EXACT) {
+                if (abs(ttScore) < TB_SCORE_BASE - MAXPLY) td.stats.staticEvalTTExactTB++;
+                if (abs(ttScore) < MATE - MAXPLY) td.stats.staticEvalTTExactMate++;
+            }
+        }
+    }
+#endif
     int staticEval = chk ? -INF : evaluate(p); // (S5(d) lazy-PV eval tried & reverted: paired A/B slower)
     int eval = staticEval;
     if (optTTScoreEval && !chk && ttHit && abs(ttScore) < MATE - MAXPLY) {
@@ -814,11 +1002,17 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
     if (!pv && !chk && !excludedMove && abs(beta) < MATE - MAXPLY) {
         if (depth <= 6 && eval - optRfpMargin * depth >= beta) return eval; // reverse futility
         if (depth <= 3 && abs(alpha) < MATE - MAXPLY && eval + 300 + 200 * depth < alpha) { // razoring
+#ifdef GM_STATS
+            td.stats.razorQsCalls++;
+#endif
             int v = qsearch(p, alpha, alpha + 1, ply, 0, 0, td);
             if (stopFlag) return 0;
             if (v <= alpha) return v;
         }
         if (nullOk && depth >= 3 && eval >= beta && (p.occ[us] & ~(p.bb[us * 6 + PAWN] | p.bb[us * 6 + KING]))) {
+#ifdef GM_STATS
+            td.stats.nullAttempts++;
+#endif
             Pos q = p;
             if (q.ep >= 0) { if (epPlayable(q)) q.key ^= zEp[q.ep & 7]; q.ep = -1; } // F9: clear EP key term only if hashed
             q.side ^= 1; q.key ^= zSide; if (q.half < 255) q.half++;
@@ -830,7 +1024,12 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             int s = -search(q, depth - 1 - R, -beta, -beta + 1, ply + 1, false, 0, 0, !cutNode, 0, td);
             td.histN--;
             if (stopFlag) return 0;
-            if (s >= beta) return s >= MATE - MAXPLY ? beta : s;
+            if (s >= beta) {
+#ifdef GM_STATS
+                td.stats.nullCutoffs++;
+#endif
+                return s >= MATE - MAXPLY ? beta : s;
+            }
         }
     }
     int best = -INF, bestMove = 0, legal = 0, quiets = 0, origAlpha = alpha, multiCutVal = 0;
@@ -892,6 +1091,9 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
         int extension = 0;
         if (ply > 0 && m == ttMove && !excludedMove && depth >= 8 && ttHit &&
             ttDepth >= depth - 3 && ttFlag != T_UPPER && abs(ttScore) < MATE - MAXPLY) {
+#ifdef GM_STATS
+            td.stats.singularCalls++;
+#endif
             int singularBeta = max(ttScore - 2 * depth, -MATE + MAXPLY);
             int singularDepth = (depth - 1) / 2;
             int seScore = search(p, singularDepth, singularBeta - 1, singularBeta, ply, false, prevMove, chk ? 1 : 0, cutNode, m, td);
@@ -926,8 +1128,16 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
                 if (m == td.killers[ply][0] || m == td.killers[ply][1]) r--;
                 r = max(0, min(r, max(0, newDepth - 1)));
             }
+#ifdef GM_STATS
+            if (r > 0) td.stats.lmrAttempts++;
+#endif
             s = -search(q, newDepth - r, -alpha - 1, -alpha, ply + 1, true, m, childChk, true, 0, td);
-            if (s > alpha && r > 0) s = -search(q, newDepth, -alpha - 1, -alpha, ply + 1, true, m, childChk, !cutNode, 0, td);
+            if (s > alpha && r > 0) {
+#ifdef GM_STATS
+                td.stats.lmrResearches++;
+#endif
+                s = -search(q, newDepth, -alpha - 1, -alpha, ply + 1, true, m, childChk, !cutNode, 0, td);
+            }
             if (s > alpha && s < beta) s = -search(q, newDepth, -beta, -alpha, ply + 1, true, m, childChk, false, 0, td);
         }
         td.histN--;
@@ -1000,12 +1210,22 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
                     }
                 }
 #endif
+#ifdef GM_STATS
+                {
+                    td.stats.stage1PickedCaps++;
+                    PinInfo piStat; initPinInfo(p, piStat, chk ? 1 : 0);
+                    if (!isLegalMove(p, m, piStat)) td.stats.stage1IllegalCaps++;
+                }
+#endif
                 int res = tryMove(m, seeHint);
                 if (res == TM_STOP) return 0;
                 if (res == TM_MULTICUT) return multiCutVal;
                 if (res == TM_BETA) goto done_moves;
             }
             // Generate quiets lazily only if Stage 1 did not cause a beta cutoff.
+#ifdef GM_STATS
+            td.stats.genQuietCalls++;
+#endif
             genQuietMoves(p, searchedTT, chk, mv, nQuiet, MAXGENMOVES - nCap);
             // Stage 2: Killers (scanned from quiet slice mv[0..nQuiet) so they aren't searched twice).
             for (int ki = 0; ki < 2; ki++) {
@@ -1032,6 +1252,10 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
                 if (res == TM_BETA) goto done_moves;
             }
             // Stage 4: Remaining quiets (scored lazily only if reached, reusing mvSc).
+#ifdef GM_STATS
+            td.stats.stage4Entries++;
+            if (nQuiet > 0) td.stats.stage4WithQuiets++;
+#endif
             int cm = (optCounterMove && prevMove) ? td.counterMove[us][mfrom(prevMove)][mto(prevMove)] : 0;
             for (int i = 0; i < nQuiet; i++) {
                 int m = mv[i];
@@ -1063,7 +1287,16 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
         int om; int16_t os; int8_t odepth; uint8_t oflag;
         unpackTTData(od, om, os, odepth, oflag);
         if (ok != p.key || depth >= odepth - 2 || flag == T_EXACT) {
-            uint64_t nd = packTTData(bestMove, (int16_t)toTT(best, ply), (int8_t)min(depth, 100), flag);
+            int writerDepth = min(depth, 100);
+#ifdef GM_STATS
+            td.stats.ttStores++;
+            if (oflag != 0) {
+                if (ok == p.key) td.stats.ttOverwriteSameKey++;
+                else td.stats.ttEvictDiffKey++;
+                if (writerDepth < odepth) td.stats.ttDowngrade++;
+            }
+#endif
+            uint64_t nd = packTTData(bestMove, (int16_t)toTT(best, ply), (int8_t)writerDepth, flag);
             e.keyXor.store(p.key ^ nd, memory_order_relaxed);
             e.data.store(nd, memory_order_relaxed);
         }
@@ -1077,6 +1310,9 @@ static int think(Pos &root, bool quiet = false) {
     // an immediately-following `stop` (main thread set it + blocked in join, then
     // this clear undid it and the search ran on).
     t0 = chrono::steady_clock::now(); mainTD.nodes = 0; mainTD.reportedNodes.store(0, memory_order_relaxed);
+#ifdef GM_STATS
+    bindGMStats(mainTD);
+#endif
     tsTally = optTimeShare || optTimeShareTrace; // R26: tally gate for this search (verified-mate probes before think() may leave it stale; think resets accumulators per iteration)
     long long tsSoftBase = softMs, tsHardBase = hardMs; // R26: allocation captured at entry; never mutated by the new form
     bool tsEligibleGo = tsClockEligible; // R26: UCI clock-go flag, captured before any search-internal state changes
@@ -1115,6 +1351,9 @@ static int think(Pos &root, bool quiet = false) {
         for (int i = 0; i < optThreads - 1; i++) {
             workers.emplace_back([&, i]() {
                 ThreadData &htd = *helperTDs[i];
+#ifdef GM_STATS
+                bindGMStats(htd);
+#endif
                 Pos hRoot = root;
                 int hScore = 0;
                 int hDeltaBase = optAspirationDelta + ((i + 1) % 3) * 5;
@@ -1186,7 +1425,12 @@ static int think(Pos &root, bool quiet = false) {
             else printf("cp %d", s);
             printf(" nodes %lld nps %lld time %lld pv", totN, ms ? totN * 1000 / ms : totN, ms);
             for (int i = 0; i < pvLen[0]; i++) printf(" %s", moveStr(pvTable[0][i]).c_str());
-            printf("\n"); fflush(stdout);
+            printf("\n");
+#ifdef GM_STATS
+            printf("info string diag hashfull %d tbprobes %lld tbhits %lld\n",
+                   ttHashfull(), tbProbeCount.load(memory_order_relaxed), tbHitCount.load(memory_order_relaxed));
+#endif
+            fflush(stdout);
         }
         // Phase 3: snapshot this completed iteration for stage-6 capture. ms was
         // already sampled above, so this copy cannot perturb any break decision

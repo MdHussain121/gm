@@ -92,6 +92,9 @@ int main(int argc, char **argv) {
         U64 hash = 1469598103934665603ULL;
         long long totNodes = 0, totMs = 0;
         maxDepth = depth; softMs = hardMs = 1LL << 30;
+#ifdef GM_STATS
+        mainTD.stats = GMStats{};
+#endif
         for (int i = 0; i < npos; i++) {
             ttClear(); memset(history, 0, sizeof history);
             Pos p; setFen(p, BENCH[i]);
@@ -109,6 +112,63 @@ int main(int argc, char **argv) {
         }
         printf("bench-signature %016llx total-nodes %lld total-ms %lld nps %lld positions %d depth %d\n",
                (unsigned long long)hash, totNodes, totMs, totMs ? totNodes * 1000 / totMs : 0, npos, depth);
+#ifdef GM_STATS
+        {
+            const GMStats &s = mainTD.stats;
+            auto pct = [](long long a, long long b) -> double { return b > 0 ? 100.0 * (double)a / (double)b : 0.0; };
+            long long evalTotal = s.evalSearch + s.evalQsStandPat + s.evalQsOther + s.evalMaxPlySearch + s.evalMaxPlyQs;
+            long long ttReplaced = s.ttOverwriteSameKey + s.ttEvictDiffKey;
+            printf("gm-stats diag hashfull %d tbprobes %lld tbhits %lld\n",
+                   ttHashfull(), tbProbeCount.load(memory_order_relaxed), tbHitCount.load(memory_order_relaxed));
+            printf("gm-stats eval total %lld search %lld (%.2f%%) qs_standpat %lld (%.2f%%) qs_other %lld (%.2f%%) maxply_search %lld maxply_qs %lld\n",
+                   evalTotal, s.evalSearch, pct(s.evalSearch, evalTotal),
+                   s.evalQsStandPat, pct(s.evalQsStandPat, evalTotal),
+                   s.evalQsOther, pct(s.evalQsOther, evalTotal),
+                   s.evalMaxPlySearch, s.evalMaxPlyQs);
+            printf("gm-stats staticeval sites %lld pv %lld (%.2f%%) tt_hit_any %lld (%.2f%%) tt_exact_tb %lld (%.2f%%) tt_exact_mate %lld (%.2f%%)\n",
+                   s.staticEvalSites, s.staticEvalPV, pct(s.staticEvalPV, s.staticEvalSites),
+                   s.staticEvalTTHitAny, pct(s.staticEvalTTHitAny, s.staticEvalSites),
+                   s.staticEvalTTExactTB, pct(s.staticEvalTTExactTB, s.staticEvalSites),
+                   s.staticEvalTTExactMate, pct(s.staticEvalTTExactMate, s.staticEvalSites));
+            printf("gm-stats stage1 picked_caps %lld illegal_caps %lld (%.2f%%)\n",
+                   s.stage1PickedCaps, s.stage1IllegalCaps, pct(s.stage1IllegalCaps, s.stage1PickedCaps));
+            printf("gm-stats null attempts %lld cutoffs %lld (%.2f%%)\n",
+                   s.nullAttempts, s.nullCutoffs, pct(s.nullCutoffs, s.nullAttempts));
+            printf("gm-stats pawntt probes %lld hits %lld (%.2f%%) misses %lld (%.2f%%)\n",
+                   s.pawnTTProbes, s.pawnTTHits, pct(s.pawnTTHits, s.pawnTTProbes),
+                   s.pawnTTMisses, pct(s.pawnTTMisses, s.pawnTTProbes));
+            printf("gm-stats staging gen_quiet_calls %lld stage4_entries %lld (%.2f%%) stage4_with_quiets %lld (%.2f%%)\n",
+                   s.genQuietCalls, s.stage4Entries, pct(s.stage4Entries, s.genQuietCalls),
+                   s.stage4WithQuiets, pct(s.stage4WithQuiets, s.genQuietCalls));
+            printf("gm-stats search singular_calls %lld razor_qs_calls %lld lmr_attempts %lld lmr_researches %lld (%.2f%%)\n",
+                   s.singularCalls, s.razorQsCalls, s.lmrAttempts, s.lmrResearches, pct(s.lmrResearches, s.lmrAttempts));
+            printf("gm-stats qsearch nodes %lld standpat_fh %lld (%.2f%%) fail_low %lld (%.2f%%) tt_stores %lld\n",
+                   s.qsNodes, s.qsStandPatFailHigh, pct(s.qsStandPatFailHigh, s.qsNodes),
+                   s.qsFailLow, pct(s.qsFailLow, s.qsNodes), s.qsTTStores);
+            printf("gm-stats qs_tt probes %lld hits %lld (%.2f%%) exact %lld lower %lld upper %lld depth_gt0 %lld (%.2f%% of hits)\n",
+                   s.qsTTProbes, s.qsTTHits, pct(s.qsTTHits, s.qsTTProbes),
+                   s.qsTTHitExact, s.qsTTHitLower, s.qsTTHitUpper,
+                   s.qsTTHitDepthPos, pct(s.qsTTHitDepthPos, s.qsTTHits));
+            printf("gm-stats see calls %lld mean_depth %.3f depth0 %lld (%.2f%%) depth1 %lld (%.2f%%) depth2p %lld (%.2f%%)\n",
+                   s.seeCalls, s.seeCalls > 0 ? (double)s.seeDepthSum / (double)s.seeCalls : 0.0,
+                   s.seeDepth0, pct(s.seeDepth0, s.seeCalls),
+                   s.seeDepth1, pct(s.seeDepth1, s.seeCalls),
+                   s.seeDepth2p, pct(s.seeDepth2p, s.seeCalls));
+            printf("gm-stats rep_scan calls %lld compares %lld mean_compares %.3f\n",
+                   s.repScanCalls, s.repScanCompares,
+                   s.repScanCalls > 0 ? (double)s.repScanCompares / (double)s.repScanCalls : 0.0);
+            printf("gm-stats tt probes %lld hits %lld (%.2f%%) cutoffs %lld (%.2f%%) stores %lld same_key %lld (%.2f%%) diff_key %lld (%.2f%%) downgrade %lld (%.2f%%)\n",
+                   s.ttProbes, s.ttHits, pct(s.ttHits, s.ttProbes), s.ttCutoffs, pct(s.ttCutoffs, s.ttProbes),
+                   s.ttStores, s.ttOverwriteSameKey, pct(s.ttOverwriteSameKey, ttReplaced),
+                   s.ttEvictDiffKey, pct(s.ttEvictDiffKey, ttReplaced),
+                   s.ttDowngrade, pct(s.ttDowngrade, ttReplaced));
+        }
+#endif
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "stats")) {
+        printf("hashfull %d tbprobes %lld tbhits %lld\n",
+               ttHashfull(), tbProbeCount.load(memory_order_relaxed), tbHitCount.load(memory_order_relaxed));
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "perft")) {
