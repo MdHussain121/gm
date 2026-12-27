@@ -260,6 +260,8 @@ static int lastMatePV[MAXPLY + 2];
 static int lastMatePVLen = 0;
 static int lastMateScore = 0;
 static bool lastMateValid = false;
+static int lastCompletedPV[MAXPLY + 2];
+static int lastCompletedPVLen = 0;
 static inline int matePliesOf(int s) { return MATE - abs(s); } // plies to mate; valid when abs(s) > MATE-MAXPLY
 static chrono::steady_clock::time_point t0;
 static inline long long elapsedMs() { return chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - t0).count(); }
@@ -281,14 +283,14 @@ static inline U64 attackersOfSq(const Pos &p, int sq, U64 occ, int side) {
 static int seeMove(const Pos &p, int m) {
     int from = mfrom(m), to = mto(m), promo = mpromo(m), us = p.side;
     int victimPt = (m & EPF) ? PAWN : (p.mb[to] == EMPTY ? -1 : p.mb[to] % 6);
-    if (victimPt < 0) {
+    if (victimPt < 0 && !promo) {
 #ifdef GM_STATS
         if (gmStatsPtr) { gmStatsPtr->seeCalls++; gmStatsPtr->seeDepth0++; }
 #endif
-        return promo ? VAL[promo] : 0;
+        return 0;
     }
     int gain[32], d = 0;
-    gain[0] = VAL[victimPt] + (promo ? VAL[promo] - VAL[PAWN] : 0);
+    gain[0] = (victimPt >= 0 ? VAL[victimPt] : 0) + (promo ? VAL[promo] - VAL[PAWN] : 0);
     int prevVal = promo ? VAL[promo] : VAL[p.mb[from] % 6];
     U64 occ = (p.all & ~bit(from)) | bit(to);
     if (m & EPF) occ &= ~bit(to + (us == WHITE ? -8 : 8));
@@ -869,7 +871,7 @@ static void recordQuietCutoff(ThreadData &td, int us, int m, int prevMove, int d
     if (!recorded) { int &h = td.history[us][mfrom(m)][mto(m)]; h += bonus - h * bonus / 16384; }
 }
 
-static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, int prevMove = 0, int chkArg = -1, bool cutNode = false, int excludedMove = 0, ThreadData &td = mainTD) {
+static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, int prevMove = 0, int chkArg = -1, bool cutNode = false, int excludedMove = 0, ThreadData &td = mainTD, int pliesFromNull = 100) {
     if (!excludedMove) td.pvLen[ply] = ply;
     bool pv = beta - alpha > 1;
     if (ply > 0) {
@@ -882,11 +884,12 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             if (!nH) return piH.checkers ? -MATE + ply : 0;
             return 0;
         }
-        if (p.half >= 4) {
+        int repLim = min((int)p.half, pliesFromNull);
+        if (repLim >= 4) {
 #ifdef GM_STATS
             td.stats.repScanCalls++;
 #endif
-            for (int i = td.histN - 3; i >= 0 && i >= td.histN - 1 - p.half; i -= 2) {
+            for (int i = td.histN - 3; i >= 0 && i >= td.histN - 1 - repLim; i -= 2) {
 #ifdef GM_STATS
                 td.stats.repScanCompares++;
 #endif
@@ -897,7 +900,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
         if (alpha >= beta) return alpha;
     }
     bool chk = chkArg >= 0 ? (bool)chkArg : inCheckP(p);
-    if (chk && !excludedMove) depth++;
+    if (chk && !excludedMove && ply + depth < MAXPLY - 1) depth++;
     if (depth <= 0) return qsearch(p, alpha, beta, ply, chk ? 1 : 0, (beta - alpha > 1) ? 1 : 0, td);
     td.nodes++;
     if (shouldPollNodes(td.nodes)) {
@@ -944,7 +947,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             ttScore = fromTT(ts, ply);
             ttDepth = td_;
             ttFlag = tf;
-            if (!pv && ttDepth >= depth) {
+            if (!pv && ply > 0 && ttDepth >= depth) {
                 if (ttFlag == T_EXACT || (ttFlag == T_LOWER && ttScore >= beta) || (ttFlag == T_UPPER && ttScore <= alpha)) {
 #ifdef GM_STATS
                     td.stats.ttCutoffs++;
@@ -980,7 +983,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
     // and before static eval/RFP/null; depth-- feeds the RFP margin and null
     // reduction below (known interaction, logged in reports/r12-iir.md).
     // optIIRNonPV is deprecated/inert (kept registered for UCI compatibility).
-    if (iirEligible(optIIR, pv, ttMove, chk, depth, ply, pv ? optIIRDepth : 4, cutNode, excludedMove)) depth--; // internal iterative reduction (PV + cut-node)
+    if (iirEligible(optIIR, pv, ttMove, chk, depth, ply, optIIRDepth, cutNode, excludedMove)) depth--; // internal iterative reduction (PV + cut-node)
 #ifdef GM_STATS
     if (!chk) {
         td.stats.evalSearch++;
@@ -1002,7 +1005,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             eval = ttScore;
         }
     }
-    if (!pv && !chk && !excludedMove && isNormalScore(beta)) {
+    if (!pv && !chk && ply > 0 && !excludedMove && isNormalScore(beta)) {
         if (depth <= 6 && eval - optRfpMargin * depth >= beta) return eval; // reverse futility
         if (depth <= 3 && isNormalScore(alpha) && eval + 300 + 200 * depth < alpha) { // razoring
 #ifdef GM_STATS
@@ -1018,13 +1021,13 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
 #endif
             Pos q = p;
             if (q.ep >= 0) { if (epPlayable(q)) q.key ^= zEp[q.ep & 7]; q.ep = -1; } // F9: clear EP key term only if hashed
-            q.side ^= 1; q.key ^= zSide; if (q.half < 255) q.half++;
+            q.side ^= 1; q.key ^= zSide; // A-S2-02: do not increment halfmove on null move
 #if defined(__GNUC__) || defined(__clang__)
             if (ttPtr) __builtin_prefetch(&ttPtr[q.key & ttMask]);
 #endif
             int R = optNullRBase + depth / optNullRDepthDiv + min((eval - beta) / optNullEvalDiv, 3);
             td.histKeys[td.histN++] = q.key;
-            int s = -search(q, depth - 1 - R, -beta, -beta + 1, ply + 1, false, 0, 0, !cutNode, 0, td);
+            int s = -search(q, depth - 1 - R, -beta, -beta + 1, ply + 1, false, 0, 0, !cutNode, 0, td, 0);
             td.histN--;
             if (stopFlag) return 0;
             if (s >= beta) {
@@ -1085,7 +1088,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             }
         }
 #endif
-        if (quiet && !pv && !chk && best > -(TB_SCORE_BASE - MAXPLY) && legal > 1) {
+        if (quiet && !pv && ply > 0 && !chk && best > -(TB_SCORE_BASE - MAXPLY) && legal > 1) {
             if ((depth <= 4 && quiets >= optLmpBase + depth * depth) ||
                 (depth <= 3 && eval + optFutilityBase + optFutilitySlope * depth <= alpha)) {
                 if (!getGivesCheck()) return TM_CONT;
@@ -1099,14 +1102,14 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
 #endif
             int singularBeta = max(ttScore - 2 * depth, -MATE + MAXPLY);
             int singularDepth = (depth - 1) / 2;
-            int seScore = search(p, singularDepth, singularBeta - 1, singularBeta, ply, false, prevMove, chk ? 1 : 0, cutNode, m, td);
+            int seScore = search(p, singularDepth, singularBeta - 1, singularBeta, ply, false, prevMove, chk ? 1 : 0, cutNode, m, td, pliesFromNull);
             if (stopFlag) return TM_STOP;
             if (seScore < singularBeta) {
-                extension = 1;
-            } else if (singularBeta >= beta) {
+                extension = (ply + depth < MAXPLY - 1) ? 1 : 0;
+            } else if (!pv && singularBeta >= beta) {
                 multiCutVal = singularBeta;
                 return TM_MULTICUT;
-            } else if (ttScore >= beta) {
+            } else if (!pv && ttScore >= beta) {
                 extension = -1;
             }
         }
@@ -1121,7 +1124,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
         int childChk = getGivesCheck() ? 1 : 0;
         bool givesCheck = quiet && childChk;
         int s;
-        if (legal == 1) s = -search(q, newDepth, -beta, -alpha, ply + 1, true, m, childChk, pv ? false : !cutNode, 0, td);
+        if (legal == 1) s = -search(q, newDepth, -beta, -alpha, ply + 1, true, m, childChk, pv ? false : !cutNode, 0, td, pliesFromNull + 1);
         else {
             int r = 0;
             if (depth >= 3 && quiet && !chk) {
@@ -1134,14 +1137,14 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
 #ifdef GM_STATS
             if (r > 0) td.stats.lmrAttempts++;
 #endif
-            s = -search(q, newDepth - r, -alpha - 1, -alpha, ply + 1, true, m, childChk, true, 0, td);
+            s = -search(q, newDepth - r, -alpha - 1, -alpha, ply + 1, true, m, childChk, true, 0, td, pliesFromNull + 1);
             if (s > alpha && r > 0) {
 #ifdef GM_STATS
                 td.stats.lmrResearches++;
 #endif
-                s = -search(q, newDepth, -alpha - 1, -alpha, ply + 1, true, m, childChk, !cutNode, 0, td);
+                s = -search(q, newDepth, -alpha - 1, -alpha, ply + 1, true, m, childChk, !cutNode, 0, td, pliesFromNull + 1);
             }
-            if (s > alpha && s < beta) s = -search(q, newDepth, -beta, -alpha, ply + 1, true, m, childChk, false, 0, td);
+            if (s > alpha && s < beta) s = -search(q, newDepth, -beta, -alpha, ply + 1, true, m, childChk, false, 0, td, pliesFromNull + 1);
         }
         td.histN--;
         if (stopFlag) { if (ply == 0 && tally) td.rootShareAcc[tsIdx] += td.nodes - tsBefore; return TM_STOP; }
@@ -1165,6 +1168,14 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
         return TM_CONT;
     };
 
+    auto storeMultiCutTT = [&]() {
+        if (!excludedMove && ePtr && !(ply == 0 && rootFilterN > 0)) {
+            int writerDepth = min(depth, 100);
+            uint64_t nd = packTTData(ttMove, (int16_t)toTT(multiCutVal, ply), (int8_t)writerDepth, T_LOWER);
+            ePtr->keyXor.store(p.key ^ nd, memory_order_relaxed);
+            ePtr->data.store(nd, memory_order_relaxed);
+        }
+    };
     int mv[MAXGENMOVES], mvSc[MAXGENMOVES], mvSee[MAXGENMOVES];
     if (!optStagedPick) {
         int n = genMoves(p, mv, false, chk ? 1 : 0);
@@ -1174,7 +1185,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             swap(mvSc[i], mvSc[bi]); swap(mv[i], mv[bi]); swap(mvSee[i], mvSee[bi]);
             int res = tryMove(mv[i], mvSee[i]);
             if (res == TM_STOP) return 0;
-            if (res == TM_MULTICUT) return multiCutVal;
+            if (res == TM_MULTICUT) { storeMultiCutTT(); return multiCutVal; }
             if (res == TM_BETA) break;
         }
     } else {
@@ -1184,7 +1195,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             searchedTT = ttMove;
             int res = tryMove(ttMove, SEE_HINT_UNKNOWN); // TT move: exempt inside tryMove by m != ttMove
             if (res == TM_STOP) return 0;
-            if (res == TM_MULTICUT) return multiCutVal;
+            if (res == TM_MULTICUT) { storeMultiCutTT(); return multiCutVal; }
             if (res == TM_BETA) goto done_moves;
         }
         {
@@ -1201,7 +1212,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
                 swap(mvSc[i], mvSc[bi]); swap(capMv[i], capMv[bi]);
                 int m = capMv[i];
                 int curSc = mvSc[i];
-                bool isCap = (m & EPF) || p.mb[mto(m)] != EMPTY;
+                bool isCap = (m & EPF) || p.mb[mto(m)] != EMPTY || mpromo(m);
                 int seeHint = SEE_HINT_UNKNOWN;
 #if GM_SEE
                 if (isCap) {
@@ -1222,7 +1233,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
 #endif
                 int res = tryMove(m, seeHint);
                 if (res == TM_STOP) return 0;
-                if (res == TM_MULTICUT) return multiCutVal;
+                if (res == TM_MULTICUT) { storeMultiCutTT(); return multiCutVal; }
                 if (res == TM_BETA) goto done_moves;
             }
             // Generate quiets lazily only if Stage 1 did not cause a beta cutoff.
@@ -1239,7 +1250,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
                         mv[i] = mv[--nQuiet];
                         int res = tryMove(km, SEE_HINT_UNKNOWN);
                         if (res == TM_STOP) return 0;
-                        if (res == TM_MULTICUT) return multiCutVal;
+                        if (res == TM_MULTICUT) { storeMultiCutTT(); return multiCutVal; }
                         if (res == TM_BETA) goto done_moves;
                         break;
                     }
@@ -1251,7 +1262,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
                 swap(mvSc[i], mvSc[bi]); swap(capMv[i], capMv[bi]); swap(mvSee[i], mvSee[bi]);
                 int res = tryMove(capMv[i], mvSee[i]); // cached stage-1 SEE
                 if (res == TM_STOP) return 0;
-                if (res == TM_MULTICUT) return multiCutVal;
+                if (res == TM_MULTICUT) { storeMultiCutTT(); return multiCutVal; }
                 if (res == TM_BETA) goto done_moves;
             }
             // Stage 4: Remaining quiets (scored lazily only if reached, reusing mvSc).
@@ -1271,7 +1282,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
                 swap(mvSc[i], mvSc[bi]); swap(mv[i], mv[bi]);
                 int res = tryMove(mv[i], SEE_HINT_UNKNOWN);
                 if (res == TM_STOP) return 0;
-                if (res == TM_MULTICUT) return multiCutVal;
+                if (res == TM_MULTICUT) { storeMultiCutTT(); return multiCutVal; }
                 if (res == TM_BETA) goto done_moves;
             }
         }
@@ -1313,6 +1324,7 @@ static int think(Pos &root, bool quiet = false) {
     // an immediately-following `stop` (main thread set it + blocked in join, then
     // this clear undid it and the search ran on).
     t0 = chrono::steady_clock::now(); mainTD.nodes = 0; mainTD.reportedNodes.store(0, memory_order_relaxed);
+    pvLen[0] = 0; lastCompletedPVLen = 0; // A-S2-03 / B-S9-A3: prevent stale ponder leak
 #ifdef GM_STATS
     bindGMStats(mainTD);
 #endif
@@ -1460,6 +1472,8 @@ static int think(Pos &root, bool quiet = false) {
         haveCompleted = true; completedScore = s;
         completedPVLen = min(pvLen[0], MAXPLY + 2);
         for (int i = 0; i < completedPVLen; i++) completedPV[i] = pvTable[0][i];
+        lastCompletedPVLen = completedPVLen;
+        for (int i = 0; i < completedPVLen; i++) lastCompletedPV[i] = completedPV[i];
         // R26 record (spec §4.1, step 1) + softEff (step 4). Mate-band scores get
         // factors exactly 1; drops involving a mate score contribute 0 (§8).
         long long tsIterNodes = nodes - tsNodesBeforeIter;
@@ -1503,17 +1517,18 @@ static int think(Pos &root, bool quiet = false) {
             softMs = min(hardMs, softMs + softMs / 2); extended = true;
         }
         stable = (cpPair && bestMove == prevBest && abs(s - prevScore) <= 20) ? stable + 1 : 1;
+        bool isTimedSearch = (tsHardBase < (1LL << 30)) && (nodeLimit == 0);
         if (optTimeShare) {
-            // spec §5 steps 3-5: mate exits (ungated) first, then hard, then softEff.
-            if (abs(s) > MATE - MAXPLY && depth >= 6 && ms > 50) break;
-            if (instantStageActive && optInstantMoves && abs(s) > MATE - MAXPLY && depth >= matePliesOf(s) + 1) break; // stage 7, UCI timed only
+            // spec §5 steps 3-5: winning mate exits (timed only) first, then hard, then softEff.
+            if (isTimedSearch && s > MATE - MAXPLY && depth >= 6 && ms > 50) break;
+            if (isTimedSearch && instantStageActive && optInstantMoves && s > MATE - MAXPLY && depth >= matePliesOf(s) + 1) break; // stage 7, UCI timed only
             if (ms > tsHardBase) break;
             if (ms > tsSoftEff) break;
         } else {
             if (ms > softMs) break;
             if (optTimeMgmt && cpPair && stable >= 3 && ms > softMs / 2) break;
-            if (abs(s) > MATE - MAXPLY && depth >= 6 && ms > 50) break;
-            if (instantStageActive && optInstantMoves && abs(s) > MATE - MAXPLY && depth >= matePliesOf(s) + 1) break; // stage 7, UCI timed only
+            if (isTimedSearch && s > MATE - MAXPLY && depth >= 6 && ms > 50) break;
+            if (isTimedSearch && instantStageActive && optInstantMoves && s > MATE - MAXPLY && depth >= matePliesOf(s) + 1) break; // stage 7, UCI timed only
         }
         // IterGuard (ST-1): predicted next-iteration finish vs effective soft.
         // effSoft composes with R26 (tsSoftEff) / TimeMgmt-extended softMs.

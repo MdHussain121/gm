@@ -249,6 +249,7 @@ static int verifiedMateMove(const Pos &cur, int &mateMovesOut) {
     memcpy(savedPV.data(), pvTable, sizeof pvTable); memcpy(savedPVLen, pvLen, sizeof pvLen);
     Pos copy = cur;
     bool savedStop = stopFlag.load(); // B1: external stop already requested (e.g. during instant stages 1-5)
+    if (savedStop || ponderRelease.load()) return 0; // A-S2-01: never clear an already-pending stop
     // The verification search must run UNRESTRICTED at ply 0 (it proves the
     // stored PV[2] mate line), so clear any root filter (searchmoves/TB)
     // for it and restore immediately after; instantProbeMove separately
@@ -257,9 +258,12 @@ static int verifiedMateMove(const Pos &cur, int &mateMovesOut) {
     for (int i = 0; i < rootFilterN; i++) savedFilter[i] = rootFilterMoves[i];
     rootFilterN = 0;
     t0 = chrono::steady_clock::now(); nodes = 0;
+    mainTD.reportedNodes.store(0, memory_order_relaxed);
+    for (auto &h : helperTDs) h->reportedNodes.store(0, memory_order_relaxed);
     auto verifyStart = t0;
     nodeLimit = optInstantVerifyNodes; softMs = hardMs = max(1LL, savedHard); stopFlag = false;
     int vs = search(copy, remaining, -INF, INF, 0, false);
+    mainTD.reportedNodes.store(mainTD.nodes, memory_order_relaxed);
     long long verifyMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - verifyStart).count();
     rootFilterN = savedFilterN;
     for (int i = 0; i < savedFilterN; i++) rootFilterMoves[i] = savedFilter[i];
@@ -269,7 +273,7 @@ static int verifiedMateMove(const Pos &cur, int &mateMovesOut) {
     // stop is witnessed by savedStop (before verification), by stopped with
     // the cap not reached, or by ponderRelease (stopSearch() stores it BEFORE
     // stopFlag on every external stop path -- see stopSearch()).
-    bool verifyCapped = stopped && nodes >= optInstantVerifyNodes;
+    bool verifyCapped = stopped && totalNodes() >= optInstantVerifyNodes;
     nodeLimit = savedNodeLim; softMs = savedSoft; hardMs = savedHard; histN = savedHistN;
     stopFlag = savedStop || ponderRelease.load() || (stopped && !verifyCapped);
     if (ponderRelease.load()) stopFlag = true; // B1 closing race: a stop racing the restore above re-raises stopFlag here (its ponderRelease store precedes its stopFlag store)
@@ -332,7 +336,7 @@ static int instantProbeMove(const Pos &root, int &infoMateMoves, bool &infoIsMat
     // Stage 6: verified mate continuation (see verifiedMateMove). Skipped
     // outright when the stored continuation move is outside the searchmoves
     // set (no verification burn); the result is membership-guarded regardless.
-    { int mm = 0, vm = 0; if (searchMovesAllows(lastMatePV[2])) vm = verifiedMateMove(root, mm); if (vm && searchMovesAllows(vm)) { infoIsMate = true; infoMateMoves = max(1, mm); return vm; } }
+    { int mm = 0, vm = 0; if (lastMatePVLen >= 3 && searchMovesAllows(lastMatePV[2])) vm = verifiedMateMove(root, mm); if (vm && searchMovesAllows(vm)) { infoIsMate = true; infoMateMoves = max(1, mm); return vm; } }
     return 0;
 }
 
@@ -840,9 +844,9 @@ static void uciLoop() {
                 }
                 ponderActive.store(false, memory_order_relaxed);
                 int pm = 0;
-                if ((ponder || (optPonder && !inf)) && m && pvLen[0] >= 2 && pvTable[0][0] == m) {
+                if ((ponder || (optPonder && !inf)) && m && lastCompletedPVLen >= 2 && lastCompletedPV[0] == m) {
                     Pos after = root;
-                    if (makeMove(after, m)) { int cand = pvTable[0][1]; if (cand && makeMove(after, cand)) pm = cand; }
+                    if (makeMove(after, m)) { int cand = lastCompletedPV[1]; if (cand && makeMove(after, cand)) pm = cand; }
                 }
                 if (pm) printf("bestmove %s ponder %s\n", moveStr(m).c_str(), moveStr(pm).c_str());
                 else printf("bestmove %s\n", m ? moveStr(m).c_str() : "0000");
