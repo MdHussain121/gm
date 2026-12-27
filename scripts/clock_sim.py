@@ -19,9 +19,11 @@ increment, i.e. a move arriving after its flag time is a flag loss).
 
 UCI: `go wtime btime winc binc` (movestogo unset), NO ponder token
 (ponder not simulated -- stated limitation). Options set per game:
-MoveOverhead, TimeMgmt (the two spins under test), Hash 128 (default,
-set explicitly), OwnBook 0 (isolates time management; book.bin is not in
-this worktree by default), InstantMoves 1 (default ON, set explicitly).
+MoveOverhead, TimeMgmt (the two spins under test), TimeShare 0 (disables
+the R26 time-share path so TimeMgmt {0,1} is actually exercised), Hash 128
+(default, set explicitly), OwnBook 0 (isolates time management; book.bin
+is not in this worktree by default), InstantMoves 1 (default ON, set
+explicitly).
 
 Matrix (default):
   latency 200ms: TCs {1+0,3+0,3+2,10+0,15+10} x MoveOverhead {10,150}
@@ -78,6 +80,39 @@ def set_affinity(core):
             return "ctypes-failed"
         except Exception:
             return "unavailable"
+
+
+PH_INC = {chess.PAWN: 0, chess.KNIGHT: 1, chess.BISHOP: 1,
+          chess.ROOK: 2, chess.QUEEN: 4, chess.KING: 0}
+
+
+def board_phase(board):
+    """Tapered game phase [0..24], matching src/position.h phIncTab."""
+    ph = 0
+    for pt, inc in PH_INC.items():
+        if inc:
+            ph += inc * (len(board.pieces(pt, chess.WHITE)) + len(board.pieces(pt, chess.BLACK)))
+    return min(24, ph)
+
+
+def expected_hard_ms(board, remaining_after_lat, move_overhead, inc_ms,
+                     phase_time=True, time_div=30, time_div_sd=40):
+    """Mirror src/uci.h computeClock() for the response-timeout guard."""
+    t_eff = max(0.0, remaining_after_lat - move_overhead)
+    if t_eff < 5:
+        return max(1.0, min(5.0, t_eff))
+    if phase_time:
+        ph = board_phase(board)
+        base_div = time_div_sd if inc_ms == 0 else time_div
+        div = max(10, base_div * (26 + ph) // 50)
+    else:
+        div = time_div
+    soft = min(t_eff / div + inc_ms * 0.75, t_eff / 3.0)
+    if phase_time and inc_ms == 0:
+        hard = min(soft * 3.0, t_eff / 5.0)
+    else:
+        hard = min(soft * 4.0, t_eff * 2.0 / 5.0)
+    return max(hard, 5.0)
 
 
 def material_cp(board, gm_color):
@@ -149,7 +184,8 @@ def run_game(job):
             if not line or line.strip() == "uciok":
                 break
         for name, val in (("MoveOverhead", move_overhead), ("TimeMgmt", time_mgmt),
-                          ("Hash", 128), ("OwnBook", 0), ("InstantMoves", 1)):
+                          ("TimeShare", 0), ("Hash", 128), ("OwnBook", 0),
+                          ("InstantMoves", 1)):
             send(f"setoption name {name} value {val}")
         send("isready")
         got, _ = read_until("readyok", time.time() + 30)
@@ -184,11 +220,8 @@ def run_game(job):
                 else:
                     go = (f"go wtime {int(opp_remaining)} "
                           f"btime {int(remaining_after_lat)} winc {inc_ms} binc {inc_ms}")
-                # expected hard cap (doc formula) -> generous response timeout
-                t_eff = max(0.0, remaining_after_lat - move_overhead)
-                div = 30
-                soft = min(t_eff / div + inc_ms * 0.75, t_eff / 3) if t_eff >= 5 else 5.0
-                hard = max(min(soft * 4, t_eff * 2 / 5), 5.0) if t_eff >= 5 else 5.0
+                # expected hard cap matching src/uci.h computeClock() -> generous response timeout
+                hard = expected_hard_ms(board, remaining_after_lat, move_overhead, inc_ms)
                 send(go)
                 t_send = time.time()
                 best, last_info = read_until(
@@ -369,6 +402,19 @@ def main():
     ap.add_argument("--only-tc", nargs="*", default=None)
     ap.add_argument("--only-latency", type=int, default=None)
     args = ap.parse_args()
+
+    if args.workers < 1:
+        ap.error("--workers must be >= 1")
+    if args.reps < 1:
+        ap.error("--reps must be >= 1")
+    if args.only_latency is not None and args.only_latency < 0:
+        ap.error("--only-latency must be >= 0")
+    if args.only_tc:
+        bad = [tc for tc in args.only_tc if tc not in TCS]
+        if bad:
+            ap.error(f"unknown --only-tc value(s): {bad} (valid: {sorted(TCS)})")
+    if not os.path.isfile(args.engine):
+        ap.error(f"engine binary not found: {args.engine}")
 
     jobs = build_jobs(args.engine, reps=args.reps, workers=args.workers,
                       only_tc=args.only_tc, only_latency=args.only_latency)

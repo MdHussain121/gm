@@ -191,11 +191,13 @@ def main(argv=None):
     ap.add_argument("--lr0", type=float, default=0.30, help="Adam lr in step-normalised units")
     ap.add_argument("--a0", type=float, default=10.0, help="classic SPSA a0 (normalised units)")
     ap.add_argument("--A", type=float, default=10.0)
+    ap.add_argument("--alpha-spsa", type=float, default=0.602, help="classic SPSA decay exponent")
     ap.add_argument("--alpha-decay", type=float, default=0.101)
     ap.add_argument("--gamma", type=float, default=0.101)
     ap.add_argument("--c0", type=float, default=1.0, help="initial perturbation in step units")
     ap.add_argument("--beta1", type=float, default=0.9)
     ap.add_argument("--beta2", type=float, default=0.999)
+    ap.add_argument("--allow-crashes", action="store_true", help="do not abort iteration on crashed/timeout/short match")
     ap.add_argument("--fixed-nodes", type=int, default=0,
                     help="screening intent only; see module docstring (real runs refuse)")
     ap.add_argument("--affinity-mask", type=int, default=65280)
@@ -227,10 +229,11 @@ def main(argv=None):
         print(f"[spsa] resume: {log_path} ({nrows} rows) -> next iter {start_iter} theta={theta}", flush=True)
 
     rng = random.Random(args.seed)
-    # Fast-forward RNG past already-logged iterations so a resumed run does
-    # not replay the same perturbations (draws per logged iter are len(params)).
+    # Fast-forward RNG past already-logged iterations using the exact same
+    # rng.choice([-1, 1]) draw used in the loop below so a resumed run stays
+    # synchronized with the original perturbation sequence.
     for _ in range(start_iter * len(params)):
-        rng.random()
+        rng.choice([-1, 1])
 
     mode = f"fixed-nodes-screening({args.fixed_nodes})UNSUPPORTED" if args.fixed_nodes else "time"
     log_f = None
@@ -277,7 +280,18 @@ def main(argv=None):
                 # Log with score 0.9? No: log NaN-ish zeros and stop -- resume re-runs this iter
                 # only if the operator truncates the row; simpler: do not log, exit nonzero.
                 return 1
-            score_plus, _summ = read_score(match_out)
+            score_plus, summ = read_score(match_out)
+            n_games = int(summ.get("n_games", 0) or 0)
+            crashes_total = (int((summ.get("engine_a") or {}).get("crashes", 0) or 0)
+                             + int((summ.get("engine_b") or {}).get("crashes", 0) or 0))
+            timeouts = int(summ.get("timeout_games", 0) or 0)
+            expected_games = args.games - (args.games % 2)
+            invalid = (summ.get("valid") is False) or (crashes_total > 0) or (timeouts > 0) or (n_games < expected_games)
+            if invalid and not args.allow_crashes:
+                print(f"[spsa] ERROR invalid match at iter {k}: n_games={n_games}/{expected_games} "
+                      f"crashes={crashes_total} timeouts={timeouts} valid={summ.get('valid')}; aborting without logging",
+                      file=sys.stderr)
+                return 1
             loss_plus = -score_plus
             loss_minus = -(1.0 - score_plus)  # minus is B: its mean score = 1 - plus mean
             loss_diff = loss_plus - loss_minus  # = 1 - 2*score_plus
@@ -304,7 +318,7 @@ def main(argv=None):
                     step_u = lr_k * mhat / (math.sqrt(vhat) + 1e-8)
                     theta_next[n] = theta[n] - step_u * float(p["step"])
             else:
-                a_k = args.a0 / ((args.A + k + 1) ** 0.602)
+                a_k = args.a0 / ((args.A + k + 1) ** args.alpha_spsa)
                 for p in params:
                     n = p["name"]
                     theta_next[n] = theta[n] - a_k * grad_u[n] * float(p["step"])

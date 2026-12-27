@@ -27,7 +27,7 @@
 #
 # Engine policy (both engines identical, overridable per test via
 # entry.options): Hash=128, Threads=1, Ponder=false, OwnBook=false.
-# (GM ignores Threads/Ponder — not advertised — kept for opponent compat.)
+# (GM advertises Threads 1..16 and Ponder; kept fixed at 1/false for parity.)
 #
 # TC grammar in the registry:
 #   "5+0.1"        real clock (base + increment), passed as -each tc=...

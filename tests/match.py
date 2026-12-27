@@ -326,10 +326,74 @@ def parse_opt_str(s):
             opts[part] = "1"
     return opts
 
-def SPRTState(elo0, elo1, alpha=0.05, beta=0.05):
+def SPRTState(elo0, elo1, alpha=0.05, beta=0.05, model="pentanomial"):
     p0 = 1/(1+10**(-elo0/400)); p1 = 1/(1+10**(-elo1/400))
-    return dict(p0=p0, p1=p1, llr=0.0,
+    return dict(p0=p0, p1=p1, llr=0.0, model=model,
                 upper=math.log((1-beta)/alpha), lower=math.log(beta/(1-alpha)))
+
+def pentanomial_counts(pairs):
+    """Bin colour-swapped pair totals (g1+g2 in {0,0.5,1,1.5,2}) into [LL,LD,DD/WL,WD,WW]."""
+    c = [0, 0, 0, 0, 0]
+    for g1, g2 in pairs:
+        idx = int(round((float(g1) + float(g2)) * 2.0))
+        if idx < 0 or idx > 4:
+            raise ValueError(f"invalid pair score sum {g1 + g2!r} (expected in 0..2 step 0.5)")
+        c[idx] += 1
+    return c
+
+def pentanomial_stats(pairs):
+    """Paired-variance Elo/SE/CI from pentanomial buckets [LL,LD,DD/WL,WD,WW]."""
+    counts = pentanomial_counts(pairs)
+    n_pairs = sum(counts)
+    n_games = 2 * n_pairs
+    if n_pairs == 0:
+        return dict(n_pairs=0, n_games=0, counts=counts, elo=0.0, se=0.0,
+                    ci=(0.0, 0.0), p=0.5, var_pair=0.0, s2_pair=0.0)
+    xs = [k / 4.0 for k in range(5)]  # per-game mean score of each bucket
+    p = sum(counts[k] * xs[k] for k in range(5)) / n_pairs
+    pcl = min(max(p, 0.5 / n_games), 1.0 - 0.5 / n_games)
+    elo = 400.0 * math.log10(pcl / (1.0 - pcl))
+    var_pair = sum(counts[k] * (xs[k] - p) ** 2 for k in range(5)) / n_pairs
+    s2_pair = (var_pair * n_pairs / (n_pairs - 1)) if n_pairs > 1 else (p * (1.0 - p))
+    s2_pair = max(s2_pair, 0.0)
+    se_p = math.sqrt(s2_pair / n_pairs)
+    d = 400.0 / (math.log(10.0) * pcl * (1.0 - pcl))
+    se_elo = se_p * d
+    return dict(n_pairs=n_pairs, n_games=n_games, counts=counts, elo=elo, se=se_elo,
+                ci=(elo - 1.96 * se_elo, elo + 1.96 * se_elo), p=p,
+                var_pair=var_pair, s2_pair=s2_pair)
+
+def pentanomial_llr(counts, p0, p1):
+    """Generalized pentanomial SPRT LLR (logistic Elo, paired variance).
+
+    Uses the standard Fishtest/fastchess Brownian-motion approximation:
+      LLR = N * ((mu - p0)^2 - (mu - p1)^2) / (2 * var_pair)
+    where N is the number of pairs, mu is the empirical per-game mean score
+    across pairs, and var_pair is the population variance of pair mean scores.
+    Falls back to 0.0 when fewer than 2 pairs or zero variance has been seen
+    with mu near the midpoint; returns a bounded sign-consistent step when all
+    pairs are strictly identical and clearly separated from the midpoint.
+    """
+    n_pairs = sum(counts)
+    if n_pairs < 2:
+        return 0.0
+    xs = [k / 4.0 for k in range(5)]
+    mu = sum(counts[k] * xs[k] for k in range(5)) / n_pairs
+    var_pair = sum(counts[k] * (xs[k] - mu) ** 2 for k in range(5)) / n_pairs
+    if var_pair < 1e-9:
+        mid = 0.5 * (p0 + p1)
+        if abs(mu - mid) < 1e-12:
+            return 0.0
+        # Degenerate zero-variance case (e.g. every pair is WW or LL).
+        var_pair = 1.0 / (4.0 * n_pairs)
+    return n_pairs * ((mu - p0) ** 2 - (mu - p1) ** 2) / (2.0 * var_pair)
+
+def validity_stats(records):
+    """Explicit timeout/crash counts and validity flag for summary.json."""
+    timeout_games = sum(1 for r in records if (r.get("reason") or "").startswith("crash_timeout:"))
+    crash_games = sum(1 for r in records if (r.get("reason") or "").startswith(("crash:", "illegal_bestmove:")))
+    valid = (timeout_games == 0 and crash_games == 0)
+    return dict(valid=valid, timeout_games=timeout_games, crash_games=crash_games)
 
 def stats(scores):
     n = len(scores)
@@ -477,6 +541,10 @@ def main():
     # CLOCK-HARNESS end
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--sprt", default="0,5", help="elo0,elo1 ; empty/'off' disables early stop")
+    ap.add_argument("--sprt-model", choices=["pentanomial", "bernoulli"], default="pentanomial",
+                    help="SPRT model: pentanomial (paired, default) or legacy bernoulli (per-game)")
+    ap.add_argument("--fail-on-timeout", action="store_true",
+                    help="exit nonzero if any engine timeout (crash_timeout) occurs")
     ap.add_argument("--fixed-n", action="store_true", help="disable SPRT early stopping")
     ap.add_argument("--max-plies", type=int, default=300)
     ap.add_argument("--no-resign", action="store_true")
@@ -542,11 +610,11 @@ def main():
     sprt_on = args.sprt and args.sprt.lower() not in ("off","none","")
     if sprt_on:
         e0, e1 = [float(x) for x in args.sprt.split(",")]
-        st = SPRTState(e0, e1)
+        st = SPRTState(e0, e1, model=args.sprt_model)
     else:
         st = None
     resign = not args.no_resign
-    scores = []; records = []
+    scores = []; pairs = []; records = []
     max_games = args.games - (args.games % 2)
     t_start = time.time(); verdict = "undecided (cap reached)"
     npairs = max_games // 2
@@ -580,27 +648,37 @@ def main():
                 print(f"game {len(scores)}/{max_games} pair={pair} opening={opname} Awhite={a_is_white} result={rec['result']} ({rec['reason']}) plies={rec['plies']} W/D/L(A)={wdl} Elo={s['elo']:.1f}±{1.96*s['se']:.1f} crashes A={engA.crashes} B={engB.crashes} elapsed={time.time()-t_start:.0f}s", flush=True)
                 crash_note = f" CRASH={rec.get('crash')}" if rec.get("crash") else ""
                 if crash_note: print(crash_note, flush=True)
+            pairs.append((pair_scores[0], pair_scores[1]))
             # newgame between pairs (idle engines only)
             engA.newgame(); engB.newgame()
             if st is not None:
-                for x in pair_scores:
-                    st["llr"] += x*math.log(st["p1"]/st["p0"]) + (1-x)*math.log((1-st["p1"])/(1-st["p0"]))
-                s = stats(scores)
+                ps = pentanomial_stats(pairs)
+                if st["model"] == "pentanomial":
+                    st["llr"] = pentanomial_llr(ps["counts"], st["p0"], st["p1"])
+                    s_disp = ps
+                else:
+                    for x in pair_scores:
+                        st["llr"] += x*math.log(st["p1"]/st["p0"]) + (1-x)*math.log((1-st["p1"])/(1-st["p0"]))
+                    s_disp = stats(scores)
                 status = "continue"
                 if st["llr"] >= st["upper"]: status = "ACCEPT H1 (Elo>=elo1)"
                 elif st["llr"] <= st["lower"]: status = "ACCEPT H0 (Elo<=elo0)"
-                print(f"  SPRT after pair {pair}: n={len(scores)} LLR={st['llr']:.3f} bounds=[{st['lower']:.3f},{st['upper']:.3f}] -> {status} Elo={s['elo']:.1f} 95%CI=[{s['ci'][0]:.1f},{s['ci'][1]:.1f}]", flush=True)
+                print(f"  SPRT({st['model']}) after pair {pair}: n={len(scores)} Ptnml={ps['counts']} LLR={st['llr']:.3f} bounds=[{st['lower']:.3f},{st['upper']:.3f}] -> {status} Elo={s_disp['elo']:.1f} 95%CI=[{s_disp['ci'][0]:.1f},{s_disp['ci'][1]:.1f}]", flush=True)
                 if not args.fixed_n and status.startswith("ACCEPT"):
                     verdict = status; break
             # save incrementally
-            save_results(outdir, args, records, scores, st, engA, engB, time.time()-t_start, verdict if st is None or args.fixed_n else ("undecided (running)" if pair < npairs-1 else verdict))
+            save_results(outdir, args, records, scores, pairs, st, engA, engB, time.time()-t_start, verdict if st is None or args.fixed_n else ("undecided (running)" if pair < npairs-1 else verdict))
     finally:
         wall = time.time()-t_start
-        save_results(outdir, args, records, scores, st, engA, engB, wall, verdict)
+        save_results(outdir, args, records, scores, pairs, st, engA, engB, wall, verdict)
         engA.kill_engine(); engB.kill_engine()
     s = stats(scores)
+    ps = pentanomial_stats(pairs)
+    vs = validity_stats(records)
     wdl = (sum(1 for x in scores if x==1), sum(1 for x in scores if x==0.5), sum(1 for x in scores if x==0))
-    print(f"FINAL n={len(scores)} W/D/L(A)={wdl} Elo={s['elo']:.2f} SE={s['se']:.2f} 95%CI=[{s['ci'][0]:.1f},{s['ci'][1]:.1f}] SPRT={verdict} LLR={st['llr'] if st else None} wall={wall:.1f}s crashes A={engA.crashes} B={engB.crashes}", flush=True)
+    print(f"FINAL n={len(scores)} W/D/L(A)={wdl} Ptnml={ps['counts']} Elo={ps['elo']:.2f} SE_paired={ps['se']:.2f} 95%CI_paired=[{ps['ci'][0]:.1f},{ps['ci'][1]:.1f}] SE_game={s['se']:.2f} SPRT({args.sprt_model})={verdict} LLR={st['llr'] if st else None} valid={vs['valid']} timeouts={vs['timeout_games']} crashes={vs['crash_games']} wall={wall:.1f}s crashes A={engA.crashes} B={engB.crashes}", flush=True)
+    if not vs["valid"]:
+        print(f"WARNING: match marked INVALID (timeouts={vs['timeout_games']}, crashes/illegal={vs['crash_games']})", flush=True)
     # CLOCK-HARNESS begin: flag/illegal counts alongside the SPRT line
     if clock_spec is not None:
         cs = clock_flag_stats(records)
@@ -610,11 +688,19 @@ def main():
               f"no_bestmove={cs['no_bestmove_games']} no_legal_move={cs['no_legal_move_games']}", flush=True)
     # CLOCK-HARNESS end
     print(f"saved to {outdir}", flush=True)
+    if args.fail_on_timeout and vs["timeout_games"] > 0:
+        print(f"ERROR: --fail-on-timeout triggered ({vs['timeout_games']} timeout game(s))", file=sys.stderr, flush=True)
+        return 2
     return 0
 
-def save_results(outdir, args, records, scores, st, engA, engB, wall, verdict):
+def save_results(outdir, args, records, scores, pairs, st, engA, engB, wall, verdict):
     s = stats(scores)
+    ps = pentanomial_stats(pairs)
+    vs = validity_stats(records)
     wdl = [sum(1 for x in scores if x==1), sum(1 for x in scores if x==0.5), sum(1 for x in scores if x==0)]
+    use_paired = (st is None or st.get("model") == "pentanomial") and ps["n_pairs"] > 0
+    rep_se = ps["se"] if use_paired else s["se"]
+    rep_ci = [ps["ci"][0], ps["ci"][1]] if use_paired else [s["ci"][0], s["ci"][1]]
     summary = dict(
         engine_a=dict(path=args.a, name=args.a_name, opts=parse_opt_str(args.a_opt), id=getattr(engA,'label_id','?'), crashes=engA.crashes),
         engine_b=dict(path=args.b, name=args.b_name, opts=parse_opt_str(args.b_opt), id=getattr(engB,'label_id','?'), crashes=engB.crashes),
@@ -622,9 +708,15 @@ def save_results(outdir, args, records, scores, st, engA, engB, wall, verdict):
         # BOOK-HARNESS begin
         book_file=getattr(args, "book_file_abs", None), book_mode=bool(getattr(args, "book_file_abs", None)),
         # BOOK-HARNESS end
-        n_games=len(scores), wdl_a=wdl, elo=s["elo"], se_elo=s["se"],
-        ci95=[s["ci"][0], s["ci"][1]], p=s["p"],
-        sprt=(dict(elo0=float(args.sprt.split(",")[0]), elo1=float(args.sprt.split(",")[1]),
+        n_games=len(scores), n_pairs=ps["n_pairs"], wdl_a=wdl,
+        pentanomial=dict(LL=ps["counts"][0], LD=ps["counts"][1], DD_WL=ps["counts"][2],
+                         WD=ps["counts"][3], WW=ps["counts"][4], counts=ps["counts"]),
+        elo=s["elo"], se_elo=rep_se, ci95=rep_ci,
+        se_elo_paired=ps["se"], ci95_paired=[ps["ci"][0], ps["ci"][1]],
+        se_elo_game=s["se"], ci95_game=[s["ci"][0], s["ci"][1]],
+        p=s["p"],
+        valid=vs["valid"], timeout_games=vs["timeout_games"], crash_games=vs["crash_games"],
+        sprt=(dict(model=st["model"], elo0=float(args.sprt.split(",")[0]), elo1=float(args.sprt.split(",")[1]),
                    llr=st["llr"], upper=st["upper"], lower=st["lower"], p0=st["p0"], p1=st["p1"], verdict=verdict) if st else None),
         wall_seconds=wall, games_per_hour=(len(scores)/wall*3600 if wall>0 and scores else None),
         # CLOCK-HARNESS begin: additive keys only (movetime mode: clock=None, counts 0)

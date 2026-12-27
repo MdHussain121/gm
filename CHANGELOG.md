@@ -20,8 +20,8 @@ Engine ID bumped to `GMBot 1.2`. New default bench signature:
 | T04 | `Pos` struct packing & deferred analytic `givesCheckMove` | +3.6% NPS, +12.75 Elo | 300 games |
 | T15 | TT-adjusted static eval (`TTScoreEval=1`) | +35.36 Elo | 1,000 games |
 | T22 | `HistoryTune`, `CounterMove=1`, `OrderTune` | +23.36 Elo | 1,000 games |
-| T31 | `TimeMgmt`, `TimeShare`, `IterGuard`, `PhaseTime` | +305.9 Elo @ 1+0, +9.4 Elo @ 10+0.1 | 1,000 games |
-| T40 | Lazy SMP (`Threads` 1..16, lockless XOR TT, `ThreadData`) | +155.5 Elo @ `Threads=4` | 520 games |
+| T31 | `TimeMgmt`, `TimeShare`, `IterGuard`, `PhaseTime` | +305.9 Elo @ 1+0, +9.4 Elo @ 10+0.1 | 700 games (corrected from 1,000) |
+| T40 | Lazy SMP (`Threads` 1..16, lockless XOR TT, `ThreadData`) | +155.5 Elo @ `Threads=4` | 200 games (corrected from 520) |
 | E03 | `PasserTune=1` (blocked scaling, rook behind passer, rule of the square) | +17.39 Elo | 1,000 games |
 | B02 | `BookAutoPly=1` & weighted book mode default | +4.34 Elo | 400 games |
 | B01 | Syzygy probe fix & 5-man auto-load | +15.21 Elo | 1,006 games |
