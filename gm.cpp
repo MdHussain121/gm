@@ -24,7 +24,7 @@ static void initAll() {
 int main(int argc, char **argv) {
     initAll();
     for (int d = 1; d < 64; d++) for (int m = 1; m < 64; m++) lmrT[d][m] = (int)(0.75 + log((double)d) * log((double)m) / 2.25);
-    ttResize(128);
+    // A-S10-09: defer 128 MiB TT allocation until bench/stats/play/uci (skip on perft/divide).
     // TEST-ONLY (Section 2 harness): "divide <depth> [fen]" prints per-root-move
     // subtree counts + Total, mirroring classic perft divide. No engine logic touched.
     if (argc > 1 && !strcmp(argv[1], "divide")) {
@@ -50,6 +50,7 @@ int main(int argc, char **argv) {
     // tactical-cpw-like, endgame-rooks. All legal (kings present); opening FENs reached by
     // standard move sequences from startpos, verified STATUS_VALID via python-chess.
     if (argc > 1 && !strcmp(argv[1], "bench")) {
+        ttResize(128);
         static const char *BENCH[] = {
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
             "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
@@ -167,6 +168,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "stats")) {
+        ttResize(128);
         printf("hashfull %d tbprobes %lld tbhits %lld\n",
                ttHashfull(), tbProbeCount.load(memory_order_relaxed), tbHitCount.load(memory_order_relaxed));
         return 0;
@@ -179,7 +181,7 @@ int main(int argc, char **argv) {
         printf("perft = %llu  (%.2fs, %.1f Mnps)\n", (unsigned long long)r, s, r / s / 1e6);
         return 0;
     }
-    if (argc > 1 && !strcmp(argv[1], "play")) { playMode(argc, argv); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "play")) { ttResize(128); playMode(argc, argv); return 0; }
     uciLoop();
     return 0;
 }
