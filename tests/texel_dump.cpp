@@ -100,7 +100,8 @@ struct Decomp {
     double bishop_factor = 1.0, kpk_factor = 1.0;
     int mg_diff = 0, eg_diff = 0;
     int pst_mg = 0, pst_eg = 0, mat_mg = 0, mat_eg = 0, pstpos_mg = 0, pstpos_eg = 0;
-    map<string, int> features, pst_sparse_mg, pst_sparse_eg;
+    int extra_mg = 0, extra_eg = 0; // non-linear terms (king safety, passed pawn adjustments)
+    map<string, int> features, pst_sparse;
 };
 
 // Replica of evaluate() (src/eval.h) with per-term accounting. Weight tables
@@ -111,6 +112,7 @@ static Decomp decompose(const Pos &p) {
     static const int phInc[6] = {0, 1, 1, 2, 4, 0};
     static const int mobBase[6] = {0, 4, 6, 7, 13, 0}, mobMg[6] = {0, 4, 5, 2, 1, 0}, mobEg[6] = {0, 4, 5, 4, 2, 0};
     static const int passMg[8] = {0, 2, 5, 12, 30, 60, 100, 0}, passEg[8] = {0, 8, 16, 32, 64, 110, 170, 0};
+    static const int atkW[6] = {0, 2, 2, 3, 5, 0};
 #if GM_EVAL2
     static const int outMg[8] = {0, 0, 0, 12, 22, 32, 42, 0}, outEg[8] = {0, 0, 0, 6, 11, 16, 21, 0};
     static const int thrMg[6] = {0, 14, 14, 22, 35, 0}, thrEg[6] = {0, 12, 12, 18, 28, 0};
@@ -121,17 +123,26 @@ static Decomp decompose(const Pos &p) {
     };
     const char *ptName[6] = {"P", "N", "B", "R", "Q", "K"};
 
-    U64 pawnsAll = p.bb[PAWN] | p.bb[6 + PAWN];
+    U64 wp = p.bb[PAWN], bp = p.bb[6 + PAWN];
+    U64 pawnsAll = wp | bp;
     U64 heavy = p.bb[ROOK] | p.bb[6 + ROOK] | p.bb[QUEEN] | p.bb[6 + QUEEN];
-    bool dead = (!pawnsAll && !heavy &&
-                 popcnt(p.bb[KNIGHT] | p.bb[BISHOP] | p.bb[6 + KNIGHT] | p.bb[6 + BISHOP]) <= 1);
+    U64 minors = p.bb[KNIGHT] | p.bb[BISHOP] | p.bb[6 + KNIGHT] | p.bb[6 + BISHOP];
+    bool dead = (!pawnsAll && !heavy && !(minors & (minors - 1)));
     d.dead_material = dead ? 1 : 0;
+    bool earlyZero = dead;
 
     int mg[2] = {0, 0}, eg[2] = {0, 0}, ph = 0;
-    U64 wp = p.bb[PAWN], bp = p.bb[6 + PAWN];
+    uint8_t pawnFiles[2] = {0, 0};
+    U64 passedPawns = 0;
     U64 wpAtt = ((wp & ~FILE_A) << 7) | ((wp & ~FILE_H) << 9);
     U64 bpAtt = ((bp & ~FILE_A) >> 9) | ((bp & ~FILE_H) >> 7);
     U64 enemyPawnAtt[2] = {bpAtt, wpAtt};
+    int ksq[2] = {p.bb[KING] ? lsb(p.bb[KING]) : -1, p.bb[6 + KING] ? lsb(p.bb[6 + KING]) : -1};
+    U64 kz[2] = {0, 0};
+    if (ksq[WHITE] >= 0) kz[WHITE] = kingAtt[ksq[WHITE]] | bit(ksq[WHITE]) | (kingAtt[ksq[WHITE]] << 8);
+    if (ksq[BLACK] >= 0) kz[BLACK] = kingAtt[ksq[BLACK]] | bit(ksq[BLACK]) | (kingAtt[ksq[BLACK]] >> 8);
+    int kingAtkCnt[2] = {0, 0}, kingAtkW[2] = {0, 0};
+
     for (int c = 0; c < 2; c++) {
         int sgn = (c == WHITE) ? 1 : -1;
         U64 ownP = p.bb[c * 6 + PAWN], oppP = p.bb[(c ^ 1) * 6 + PAWN];
@@ -144,24 +155,30 @@ static Decomp decompose(const Pos &p) {
                 d.mat_mg += sgn * MGV[pt]; d.mat_eg += sgn * EGV[pt];
                 int canon = (c == WHITE) ? (sq ^ 56) : sq;
                 string key = string(ptName[pt]) + "_" + to_string(canon);
-                d.pst_sparse_mg[key] += sgn * MGP[pt][canon];
-                d.pst_sparse_eg[key] += sgn * EGP[pt][canon];
+                d.pst_sparse[key] += sgn;
                 d.pstpos_mg += sgn * MGP[pt][canon]; d.pstpos_eg += sgn * EGP[pt][canon];
 
                 if (pt >= KNIGHT && pt <= QUEEN) {
-                    int cnt = popcnt(attacksOf(pt, sq, p.all) & ~p.occ[c] & ~enemyPawnAtt[c]);
+                    U64 att = attacksOf(pt, sq, p.all);
+                    int cnt = popcnt(att & ~p.occ[c] & ~enemyPawnAtt[c]);
                     mg[c] += (cnt - mobBase[pt]) * mobMg[pt]; eg[c] += (cnt - mobBase[pt]) * mobEg[pt];
                     addF(string("mobility_") + ptName[pt] + "_excess", sgn * (cnt - mobBase[pt]));
-#if GM_EVAL2
-                    if (enemyPawnAtt[c] & bit(sq)) {
-                        mg[c] -= thrMg[pt] * optThreatScale / 100; eg[c] -= thrEg[pt] * optThreatScale / 100;
-                        addF(string("threat_") + ptName[pt], sgn * 1);
+                    if (att & kz[c ^ 1]) {
+                        kingAtkCnt[c ^ 1]++;
+                        kingAtkW[c ^ 1] += atkW[pt];
                     }
-                    if (pt == KNIGHT) {
-                        int relRank = c == WHITE ? (sq >> 3) : 7 - (sq >> 3);
-                        if (relRank >= 3 && !(enemyPawnAtt[c] & bit(sq)) && (pawnAtt[c ^ 1][sq] & ownP)) {
-                            mg[c] += outMg[relRank]; eg[c] += outEg[relRank];
-                            addF("outpost_r" + to_string(relRank), sgn);
+#if GM_EVAL2
+                    if (optEvalPositional) {
+                        if (optPosThreat && (enemyPawnAtt[c] & bit(sq))) {
+                            mg[c] -= thrMg[pt] * optThreatScale / 100; eg[c] -= thrEg[pt] * optThreatScale / 100;
+                            addF(string("threat_") + ptName[pt], sgn * 1);
+                        }
+                        if (optPosOutpost && pt == KNIGHT) {
+                            int relRank = c == WHITE ? (sq >> 3) : 7 - (sq >> 3);
+                            if (relRank >= 3 && !(enemyPawnAtt[c] & bit(sq)) && (pawnAtt[c ^ 1][sq] & ownP)) {
+                                mg[c] += outMg[relRank]; eg[c] += outEg[relRank];
+                                addF("outpost_r" + to_string(relRank), sgn);
+                            }
                         }
                     }
 #endif
@@ -171,7 +188,7 @@ static Decomp decompose(const Pos &p) {
                             else { mg[c] += 10; eg[c] += 5; addF("rook_semi", sgn); }
                         }
 #if GM_EVAL2
-                        {
+                        if (optEvalPositional && optPosRook7) {
                             int relRank = c == WHITE ? (sq >> 3) : 7 - (sq >> 3);
                             if (relRank == 6) {
                                 int cnt7 = 0; U64 ep7 = oppP;
@@ -183,13 +200,15 @@ static Decomp decompose(const Pos &p) {
 #endif
                     }
                 } else if (pt == PAWN) {
+                    pawnFiles[c] |= (uint8_t)(1u << f);
                     int rank = c == WHITE ? (sq >> 3) : 7 - (sq >> 3);
                     if (!(passedMask[c][sq] & oppP) && !(fileMask[f] & ownP & passedMask[c][sq])) {
                         mg[c] += passMg[rank]; eg[c] += passEg[rank];
                         addF("passed_r" + to_string(rank), sgn);
+                        passedPawns |= bit(sq);
                     }
 #if GM_EVAL2
-                    {
+                    if (optEvalPositional && optPosConnected) {
                         int relRank = c == WHITE ? (sq >> 3) : 7 - (sq >> 3);
                         bool conn = false;
                         if (relRank >= 1) {
@@ -208,7 +227,100 @@ static Decomp decompose(const Pos &p) {
                 }
             }
         }
-        if (popcnt(p.bb[c * 6 + BISHOP]) >= 2) { mg[c] += 28; eg[c] += 50; addF("bishop_pair", sgn); }
+        U64 bish = p.bb[c * 6 + BISHOP];
+        if (bish & (bish - 1)) { mg[c] += 28; eg[c] += 50; addF("bishop_pair", sgn); }
+    }
+    // Non-linear king-shield / king-zone / passed-pawn adjustment terms (mirror src/eval.h).
+    for (int c = 0; c < 2; c++) {
+        int sgn = (c == WHITE) ? 1 : -1;
+        U64 ownP = p.bb[c * 6 + PAWN];
+        if (ksq[c] >= 0) {
+            int kf = ksq[c] & 7, kr = c == WHITE ? (ksq[c] >> 3) : 7 - (ksq[c] >> 3);
+            if (kr <= 2) {
+                int fLo = kf > 0 ? kf - 1 : 0, fHi = kf < 7 ? kf + 1 : 7;
+                for (int ff = fLo; ff <= fHi; ff++) {
+                    if (!((pawnFiles[c] >> ff) & 1)) {
+                        int pen = !((pawnFiles[c ^ 1] >> ff) & 1) ? (ff == kf ? 20 : 12) : (ff == kf ? 10 : 6);
+                        mg[c] -= pen;
+                        d.extra_mg -= sgn * pen;
+                    }
+                }
+            }
+        }
+        if (passedPawns) {
+            U64 pb = passedPawns & ownP;
+            while (pb) {
+                int sq = poplsb(pb);
+                int rank = c == WHITE ? (sq >> 3) : 7 - (sq >> 3);
+                int stopSq = sq + (c == WHITE ? 8 : -8);
+                int f = sq & 7;
+                bool enemyBlocked = false;
+                if (stopSq >= 0 && stopSq < 64) {
+                    if (p.occ[c ^ 1] & bit(stopSq)) {
+                        enemyBlocked = true;
+                        int dmg = passMg[rank] / 3;
+                        int deg = optPasserTune ? passEg[rank] / 2 : passEg[rank] / 3;
+                        mg[c] -= dmg; eg[c] -= deg;
+                        d.extra_mg -= sgn * dmg; d.extra_eg -= sgn * deg;
+                    } else if (p.occ[c] & bit(stopSq)) {
+                        int deg = passEg[rank] / 6;
+                        eg[c] -= deg;
+                        d.extra_eg -= sgn * deg;
+                    }
+                    if (rank >= 3 && ksq[0] >= 0 && ksq[1] >= 0) {
+                        int dOwn = max(abs((ksq[c] & 7) - (stopSq & 7)), abs((ksq[c] >> 3) - (stopSq >> 3)));
+                        int dOpp = max(abs((ksq[c ^ 1] & 7) - (stopSq & 7)), abs((ksq[c ^ 1] >> 3) - (stopSq >> 3)));
+                        int kBonus = (dOpp * 5 - dOwn * 3) * (rank - 2);
+                        int deg = (optPasserTune && enemyBlocked) ? (kBonus / 2) : kBonus;
+                        eg[c] += deg;
+                        d.extra_eg += sgn * deg;
+                    }
+                }
+                if (pawnAtt[c ^ 1][sq] & ownP) {
+                    int dmg = rank * 2, deg = rank * 4;
+                    mg[c] += dmg; eg[c] += deg;
+                    d.extra_mg += sgn * dmg; d.extra_eg += sgn * deg;
+                }
+                if (optPasserTune) {
+                    U64 behindFile = fileMask[f] & passedMask[c ^ 1][sq];
+                    if ((p.bb[c * 6 + ROOK] | p.bb[(c ^ 1) * 6 + ROOK]) & behindFile) {
+                        U64 rAtt = rookAtt(sq, p.all) & behindFile;
+                        if (rAtt & p.bb[c * 6 + ROOK]) {
+                            int dmg = 8 + rank * 2, deg = 14 + rank * 4;
+                            mg[c] += dmg; eg[c] += deg;
+                            d.extra_mg += sgn * dmg; d.extra_eg += sgn * deg;
+                        }
+                        if (rAtt & p.bb[(c ^ 1) * 6 + ROOK]) {
+                            int dmg = 8 + rank * 2, deg = 14 + rank * 4;
+                            mg[c] -= dmg; eg[c] -= deg;
+                            d.extra_mg -= sgn * dmg; d.extra_eg -= sgn * deg;
+                        }
+                    }
+                    if (!heavy && !minors && ksq[0] >= 0 && ksq[1] >= 0) {
+                        U64 frontFile = fileMask[f] & passedMask[c][sq];
+                        if (!(p.occ[c] & frontFile)) {
+                            int promoSq = (c == WHITE) ? (56 + f) : f;
+                            int promoSteps = (rank == 1) ? 5 : (7 - rank);
+                            int kDist = max(abs((ksq[c ^ 1] & 7) - f), abs((ksq[c ^ 1] >> 3) - (promoSq >> 3)));
+                            int tempo = (p.side != c) ? 1 : 0;
+                            if (kDist > promoSteps + tempo) {
+                                int deg = 350 + rank * 35;
+                                eg[c] += deg;
+                                d.extra_eg += sgn * deg;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (int c = 0; c < 2; c++) {
+        int sgn = (c == WHITE) ? 1 : -1;
+        if (ksq[c] >= 0 && kingAtkCnt[c] >= 2) {
+            int pen = min(kingAtkW[c] * kingAtkW[c] * 3 / 4, 250);
+            mg[c] -= pen;
+            d.extra_mg -= sgn * pen;
+        }
     }
     if (ph > 24) ph = 24;
     d.phase = ph;
@@ -216,26 +328,29 @@ static Decomp decompose(const Pos &p) {
     int score = (d.mg_diff * ph + d.eg_diff * (24 - ph)) / 24;
     d.score_white_raw = score;
 #if GM_EVAL2
-    if (popcnt(p.all) <= 20) {
-        if (popcnt(p.bb[KNIGHT] | p.bb[6 + KNIGHT] | p.bb[ROOK] | p.bb[6 + ROOK] | p.bb[QUEEN] | p.bb[6 + QUEEN]) == 0
-            && popcnt(p.bb[BISHOP]) == 1 && popcnt(p.bb[6 + BISHOP]) == 1) {
-            int wbs = lsb(p.bb[BISHOP]), bbs = lsb(p.bb[6 + BISHOP]);
-            bool sameCol = (((wbs >> 3) + (wbs & 7)) & 1) == (((bbs >> 3) + (bbs & 7)) & 1);
-            if (!pawnsAll && sameCol) { score = 0; d.bishop_factor = 0.0; }
-            else if (!sameCol && popcnt(wp) == popcnt(bp)) { score = score * 3 / 5; d.bishop_factor = 0.6; }
+    if (optEvalEndgame && popcnt(p.all) <= 20) {
+        if (!(p.bb[KNIGHT] | p.bb[6 + KNIGHT] | p.bb[ROOK] | p.bb[6 + ROOK] | p.bb[QUEEN] | p.bb[6 + QUEEN])) {
+            U64 wB = p.bb[BISHOP], bB = p.bb[6 + BISHOP], allB = wB | bB;
+            bool sameColAll = allB && (!(allB & 0x55AA55AA55AA55AAULL) || !(allB & 0xAA55AA55AA55AA55ULL));
+            if (!pawnsAll && allB && sameColAll) { score = 0; d.bishop_factor = 0.0; earlyZero = true; }
+            else if (wB && !(wB & (wB - 1)) && bB && !(bB & (bB - 1)) && !sameColAll && popcnt(wp) == popcnt(bp)) {
+                score = score * 3 / 5; d.bishop_factor = 0.6;
+            }
         }
-        if (popcnt(p.all) == 3 && popcnt(pawnsAll) == 1 && popcnt(p.bb[KING]) == 1 && popcnt(p.bb[6 + KING]) == 1) {
-            if (popcnt(wp) == 1 && popcnt(bp) == 0) {
+        if (pawnsAll && !(pawnsAll & (pawnsAll - 1)) && popcnt(p.all) == 3 &&
+            p.bb[KING] && !(p.bb[KING] & (p.bb[KING] - 1)) &&
+            p.bb[6 + KING] && !(p.bb[6 + KING] & (p.bb[6 + KING] - 1))) {
+            if (wp) {
                 int ps = lsb(wp), f = ps & 7, bk = kingSq(p, BLACK);
                 bool corner = (f == 0 || f == 7) && bk == (56 + f);
                 bool inFront = (bk >> 3) > (ps >> 3) && (ps >> 3) <= 4 && (abs((bk & 7) - f) <= 1);
-                if (corner) { score = 0; d.kpk_factor = 0.0; }
+                if (corner) { score = 0; d.kpk_factor = 0.0; earlyZero = true; }
                 else if (inFront) { score = score * 3 / 10; d.kpk_factor = 0.3; }
-            } else if (popcnt(bp) == 1 && popcnt(wp) == 0) {
+            } else {
                 int ps = lsb(bp), f = ps & 7, wk = kingSq(p, WHITE);
                 bool corner = (f == 0 || f == 7) && wk == f;
                 bool inFront = (wk >> 3) < (ps >> 3) && (7 - (ps >> 3)) <= 4 && (abs((wk & 7) - f) <= 1);
-                if (corner) { score = 0; d.kpk_factor = 0.0; }
+                if (corner) { score = 0; d.kpk_factor = 0.0; earlyZero = true; }
                 else if (inFront) { score = score * 3 / 10; d.kpk_factor = 0.3; }
             }
         }
@@ -243,7 +358,7 @@ static Decomp decompose(const Pos &p) {
 #endif
     if (dead) score = 0;
     d.eval_white = score;
-    d.eval_stm = (p.side == WHITE ? score : -score) + optTempo;
+    d.eval_stm = earlyZero ? 0 : ((p.side == WHITE ? score : -score) + optTempo);
     return d;
 }
 
@@ -333,6 +448,9 @@ int main(int argc, char **argv) {
             << ",\"kpk_factor\":" << d.kpk_factor
             << ",\"eg_factor\":" << (d.bishop_factor * d.kpk_factor)
             << ",\"threat_scale\":" << optThreatScale
+            << ",\"eval_positional\":" << optEvalPositional
+            << ",\"eval_endgame\":" << optEvalEndgame
+            << ",\"passer_tune\":" << optPasserTune
             << ",\"tempo\":" << optTempo
             << ",\"mg_diff\":" << d.mg_diff
             << ",\"eg_diff\":" << d.eg_diff
@@ -342,12 +460,16 @@ int main(int argc, char **argv) {
             << ",\"mat_eg\":" << d.mat_eg
             << ",\"pstpos_mg\":" << d.pstpos_mg
             << ",\"pstpos_eg\":" << d.pstpos_eg
+            << ",\"extra_mg\":" << d.extra_mg
+            << ",\"extra_eg\":" << d.extra_eg
             << ",\"features\":";
         emitIntMap(out, d.features);
+        out << ",\"pst_sparse\":";
+        emitIntMap(out, d.pst_sparse);
         out << ",\"pst_sparse_mg\":";
-        emitIntMap(out, d.pst_sparse_mg);
+        emitIntMap(out, d.pst_sparse);
         out << ",\"pst_sparse_eg\":";
-        emitIntMap(out, d.pst_sparse_eg);
+        emitIntMap(out, d.pst_sparse);
         out << "}\n";
         nOut++;
     }

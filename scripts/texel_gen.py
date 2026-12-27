@@ -41,7 +41,8 @@ from pathlib import Path
 import chess
 import chess.pgn
 
-RESULT_WDL = {"1-0": 1, "0-1": -1, "1/2-1/2": 0, "*": 0}
+RESULT_WDL = {"1-0": 1, "0-1": -1, "1/2-1/2": 0}
+BAD_REASON_PREFIXES = ("crash:", "crash_timeout:", "illegal_bestmove:", "flag:")
 
 
 def set_affinity(mask=65280):
@@ -57,48 +58,71 @@ def set_affinity(mask=65280):
         print(f"[texel_gen] WARNING affinity not set: {e}", flush=True)
 
 
-def sample_positions(board_factory_moves, min_ply, stride, max_per_game):
+def sample_positions(board_factory_moves, min_ply, stride, max_per_game, quiet_only=True):
     """board_factory_moves: list of UCI moves from startpos (opening+moves).
-    Returns list of FENs sampled after ply>=min_ply, every stride-th ply."""
+    Returns list of FENs sampled after ply>=min_ply, every stride-th ply.
+    When quiet_only is True, skips positions in check or reached by a
+    capture/promotion move."""
     board = chess.Board()
     fens = []
     for ply, uci in enumerate(board_factory_moves, start=1):
         mv = chess.Move.from_uci(uci)
         if mv not in board.legal_moves:
             break
+        is_capture = board.is_capture(mv)
+        is_promo = mv.promotion is not None
         board.push(mv)
         if ply >= min_ply and (ply - min_ply) % stride == 0:
+            if quiet_only and (is_capture or is_promo or board.is_check()):
+                continue
             fens.append(board.fen())
             if max_per_game and len(fens) >= max_per_game:
                 break
     return fens
 
 
-def games_from_jsonl(path):
+def games_from_jsonl(path, include_bad_reasons=False):
     games = []
+    skipped_bad = 0
     with open(path) as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
             r = json.loads(line)
+            reason = str(r.get("reason") or "")
+            if not include_bad_reasons and reason.startswith(BAD_REASON_PREFIXES):
+                skipped_bad += 1
+                continue
             moves = list(r.get("opening_moves", [])) + list(r.get("moves", []))
             games.append((moves, r.get("result", "*")))
+    if skipped_bad:
+        print(f"[texel_gen] skipped {skipped_bad} crash/timeout/illegal/flag game(s)", flush=True)
     return games
 
 
-def games_from_pgn(path):
+def games_from_pgn(path, include_bad_reasons=False):
     games = []
+    skipped_bad = 0
     with open(path) as f:
         while True:
             game = chess.pgn.read_game(f)
             if game is None:
                 break
-            board = game.board()
+            reason = str(game.headers.get("Reason") or "")
+            term = str(game.headers.get("Termination") or "").lower()
+            if not include_bad_reasons and (
+                reason.startswith(BAD_REASON_PREFIXES)
+                or any(k in term for k in ("time forfeit", "crash", "illegal", "disconnect", "abandoned"))
+            ):
+                skipped_bad += 1
+                continue
             moves = []
             for mv in game.mainline_moves():
                 moves.append(mv.uci())
             games.append((moves, game.headers.get("Result", "*")))
+    if skipped_bad:
+        print(f"[texel_gen] skipped {skipped_bad} crash/timeout/illegal/flag game(s)", flush=True)
     return games
 
 
@@ -138,6 +162,9 @@ def main(argv=None):
     ap.add_argument("--limit-games", type=int, default=0, help="0 = all games")
     ap.add_argument("--max-plies", type=int, default=300, help="synthetic playout cap only")
     ap.add_argument("--game-prefix", default=None, help="default: input dir stem, or 'synth'")
+    ap.add_argument("--include-nonquiet", action="store_true", help="keep positions in check or after capture/promotion")
+    ap.add_argument("--include-timeouts", action="store_true", help="keep crash/timeout/illegal/flag games")
+    ap.add_argument("--no-dedup", action="store_true", help="disable global FEN deduplication")
     args = ap.parse_args(argv)
     set_affinity()
 
@@ -148,17 +175,17 @@ def main(argv=None):
         prefix = prefix or "synth"
         source = f"synthetic random playouts n={args.synthetic_games} seed={args.synthetic_seed}"
     elif args.jsonl:
-        games = games_from_jsonl(args.jsonl); source = args.jsonl
+        games = games_from_jsonl(args.jsonl, include_bad_reasons=args.include_timeouts); source = args.jsonl
         prefix = prefix or Path(args.jsonl).parent.name or "games"
     elif args.pgn:
-        games = games_from_pgn(args.pgn); source = args.pgn
+        games = games_from_pgn(args.pgn, include_bad_reasons=args.include_timeouts); source = args.pgn
         prefix = prefix or Path(args.pgn).parent.name or "games"
     elif args.dir:
         d = Path(args.dir)
         if (d / "games.jsonl").exists():
-            games = games_from_jsonl(d / "games.jsonl"); source = str(d / "games.jsonl")
+            games = games_from_jsonl(d / "games.jsonl", include_bad_reasons=args.include_timeouts); source = str(d / "games.jsonl")
         elif (d / "games.pgn").exists():
-            games = games_from_pgn(d / "games.pgn"); source = str(d / "games.pgn")
+            games = games_from_pgn(d / "games.pgn", include_bad_reasons=args.include_timeouts); source = str(d / "games.pgn")
         else:
             print(f"[texel_gen] ERROR: no games.jsonl/games.pgn in {d}", file=sys.stderr); return 2
         prefix = prefix or d.name
@@ -171,14 +198,28 @@ def main(argv=None):
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     npos = 0
+    skipped_unknown = 0
+    skipped_dup = 0
+    seen_fens = set()
+    quiet_only = not args.include_nonquiet
     with open(out_path, "w", newline="\n") as f:
         for gi, (moves, result) in enumerate(games):
-            wdl = RESULT_WDL.get(result, 0)
+            if result not in RESULT_WDL:
+                skipped_unknown += 1
+                continue
+            wdl = RESULT_WDL[result]
             gid = f"{prefix}#{gi}"
-            for fen in sample_positions(moves, args.min_ply, args.stride, args.max_per_game):
+            for fen in sample_positions(moves, args.min_ply, args.stride, args.max_per_game, quiet_only=quiet_only):
+                if not args.no_dedup:
+                    epd = " ".join(fen.split()[:4])
+                    if epd in seen_fens:
+                        skipped_dup += 1
+                        continue
+                    seen_fens.add(epd)
                 f.write(f"{gid}\t{wdl}\t{fen}\n")
                 npos += 1
-    print(f"[texel_gen] source={source} games={len(games)} positions={npos} -> {out_path}")
+    print(f"[texel_gen] source={source} games={len(games)} positions={npos} "
+          f"skipped_unknown_result={skipped_unknown} skipped_dups={skipped_dup} -> {out_path}")
     return 0
 
 
