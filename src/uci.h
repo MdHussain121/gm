@@ -184,11 +184,16 @@ static void installRootFilter(const int *tbMoves, int tbN) {
 // Reached only via stage 4 (normal timed go && InstantMoves=1, search thread);
 // the UCI go handler's own syzygy probe covers every other non-ponder go.
 static bool tbRootFilterSet = false;
+static int tbInstantScore = 0;
+static bool tbInstantHit = false;
 static int tbDecisiveMove(const Pos &p) {
     TbRootResult tbr;
     if (!tbProbeRoot(p, tbr)) return 0;
     if (tbr.kind == 1) {
         if (searchMovesAllows(tbr.move)) {
+            tbInstantHit = true;
+            tbInstantScore = (tbr.wdl == TB_WDL_WIN || tbr.wdl == TB_WDL_CURSED_WIN) ? TB_SCORE_BASE
+                           : (tbr.wdl == TB_WDL_LOSS || tbr.wdl == TB_WDL_BLESSED_LOSS) ? -TB_SCORE_BASE : 0;
             printf("info string Syzygy root probe: wdl %d dtz %d move %s\n", tbr.wdl, tbr.dtz, moveStr(tbr.move).c_str());
             fflush(stdout);
             return tbr.move;
@@ -280,7 +285,7 @@ static int verifiedMateMove(const Pos &cur, int &mateMovesOut) {
 static int instantProbeMove(const Pos &root, int &infoMateMoves, bool &infoIsMate, int bookMaxPlyOverride = -1) {
     infoMateMoves = 0; infoIsMate = false; instantBookHit = false;
     if (!optInstantMoves) return 0;
-    rootFilterN = 0; tbRootFilterSet = false; // stage 4 installs a filter only on a TB hit (cleared after think)
+    rootFilterN = 0; tbRootFilterSet = false; tbInstantHit = false; tbInstantScore = 0; // stage 4 installs a filter only on a TB hit (cleared after think)
     // searchmoves: install the effective set as the root filter for the
     // think() that follows a fall-through (stage 4 intersects its TB filter
     // into it; stage 6 verification clears it temporarily, see above).
@@ -445,7 +450,7 @@ static void uciLoop() {
             // Syzygy (Phase 2): default OFF/empty. Path is a single token
             // (no spaces); separator ';' on Windows, ':' elsewhere.
             printf("option name SyzygyPath type string default %s\n", optSyzygyPath.c_str());
-            printf("option name SyzygyProbeLimit type spin default %d min 0 max 5\n", optSyzygyProbeLimit);
+            printf("option name SyzygyProbeLimit type spin default %d min 0 max 7\n", optSyzygyProbeLimit);
             printf("option name SyzygyProbeDepth type spin default %d min 0 max 6\n", optSyzygyProbeDepth);
             printf("option name Syzygy50MoveRule type spin default %d min 0 max 1\n", optSyzygy50MoveRule);
             // /Syzygy
@@ -591,7 +596,7 @@ static void uciLoop() {
                 else if (name == "SeeQuietSlope") optSeeQuietSlope = clampOpt(v, 0, 120);
                 else if (name == "SeeQuietDepth") optSeeQuietDepth = clampOpt(v, 0, 6);
                 // /SeePrune
-                else if (name == "SyzygyProbeLimit") optSyzygyProbeLimit = clampOpt(v, 0, 5);
+                else if (name == "SyzygyProbeLimit") optSyzygyProbeLimit = clampOpt(v, 0, 7);
                 else if (name == "SyzygyProbeDepth") optSyzygyProbeDepth = clampOpt(v, 0, 6);
                 else if (name == "Syzygy50MoveRule") optSyzygy50MoveRule = clampOpt(v, 0, 1);
                 // /Syzygy
@@ -808,10 +813,11 @@ static void uciLoop() {
                     // line alone cannot distinguish stage 3 from stages 1/5).
                     if (instantBookHit) printf("info string book move %s\n", moveStr(instantMove).c_str());
                     if (instantIsMate) printf("info depth 0 score mate %d nodes 0 time 0 pv %s\n", instantMateMoves, moveStr(instantMove).c_str());
+                    else if (tbInstantHit) printf("info depth 0 score cp %d nodes 0 time 0 pv %s\n", tbInstantScore, moveStr(instantMove).c_str());
                     else printf("info depth 0 score cp 0 nodes 0 time 0 pv %s\n", moveStr(instantMove).c_str());
                     fflush(stdout);
                     m = instantMove; nodes = 0; pvLen[0] = 0;
-                    thinkScore = instantIsMate ? MATE - (2 * instantMateMoves - 1) : 0;
+                    thinkScore = instantIsMate ? MATE - (2 * instantMateMoves - 1) : (tbInstantHit ? tbInstantScore : 0);
                     rootFilterN = 0; searchMovesN = 0; // go done; drop filters (next go resets regardless)
                 } else {
                     instantStageActive = stageActive; // Phase 3 stage-7 gate: UCI timed thread only

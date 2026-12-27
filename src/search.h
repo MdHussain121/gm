@@ -464,7 +464,7 @@ static bool isPseudoLegal(const Pos &p, int m) {
 // optQsearchTT, so optQsearchTT=0 is fully inert (no TT writes).
 static void qsTTStoreBound(const Pos &p, int best, int origAlpha, int beta) {
     if (!optQsearchTT || !ttPtr) return;
-    if (abs(best) > MATE - MAXPLY) return;
+    if (isDecisiveScore(best)) return;
     uint8_t flag;
     if (best >= beta) flag = T_LOWER;
     else if (best <= origAlpha) {
@@ -963,16 +963,14 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
     // Adjusts win/loss by ply so search prefers faster TB conversions and
     // stores ply-normalized exact TT entry via toTT().
     // Inert when TB off (tbEnabled/optSyzygyProbeLimit gates inside).
+    // A-S8-02: return TB WDL score directly without writing halfmove-blind
+    // depth-100 T_EXACT entries to the shared TT (which could break 50-move
+    // draws on half>0 transpositions).
     if (!excludedMove && tbEnabled && ply > 0 && optSyzygyProbeDepth > 0 && depth >= optSyzygyProbeDepth) {
         int tbScore;
         if (tbProbeWdl(p, tbScore)) {
             if (tbScore > 0) tbScore -= ply;
             else if (tbScore < 0) tbScore += ply;
-            uint64_t nd = packTTData(ttMove, (int16_t)toTT(tbScore, ply), 100, T_EXACT);
-            if (ePtr) {
-                ePtr->keyXor.store(p.key ^ nd, memory_order_relaxed);
-                ePtr->data.store(nd, memory_order_relaxed);
-            }
             return tbScore;
         }
     }
@@ -999,14 +997,14 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
 #endif
     int staticEval = chk ? -INF : evaluate(p); // (S5(d) lazy-PV eval tried & reverted: paired A/B slower)
     int eval = staticEval;
-    if (optTTScoreEval && !chk && ttHit && abs(ttScore) < MATE - MAXPLY) {
+    if (optTTScoreEval && !chk && ttHit && isNormalScore(ttScore)) {
         if (ttFlag == T_EXACT || (ttFlag == T_LOWER && ttScore > eval) || (ttFlag == T_UPPER && ttScore < eval)) {
             eval = ttScore;
         }
     }
-    if (!pv && !chk && !excludedMove && abs(beta) < MATE - MAXPLY) {
+    if (!pv && !chk && !excludedMove && isNormalScore(beta)) {
         if (depth <= 6 && eval - optRfpMargin * depth >= beta) return eval; // reverse futility
-        if (depth <= 3 && abs(alpha) < MATE - MAXPLY && eval + 300 + 200 * depth < alpha) { // razoring
+        if (depth <= 3 && isNormalScore(alpha) && eval + 300 + 200 * depth < alpha) { // razoring
 #ifdef GM_STATS
             td.stats.razorQsCalls++;
 #endif
@@ -1033,7 +1031,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
 #ifdef GM_STATS
                 td.stats.nullCutoffs++;
 #endif
-                return s >= MATE - MAXPLY ? beta : s;
+                return s >= TB_SCORE_BASE - MAXPLY ? beta : s;
             }
         }
     }
@@ -1075,7 +1073,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
         // checking move, TT move, or when best is mate-lost. Pruned moves are
         // not searched and not recorded in quietList (return precedes both).
 #if GM_SEE
-        if (optSeePrune && legal > 1 && !pv && !chk && best > -MATE + MAXPLY && m != ttMove) {
+        if (optSeePrune && legal > 1 && !pv && !chk && best > -(TB_SCORE_BASE - MAXPLY) && m != ttMove) {
             if (capture && !mpromo(m) && depth <= optSeeCapDepth && !getGivesCheck()) { // B1 captures
                 td.seeEligibleCap++; // eligible = all gates above + margin comparison below
                 int sv = (seeHint != SEE_HINT_UNKNOWN) ? seeHint : seeMove(p, m); // cached by picker where computed
@@ -1087,7 +1085,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             }
         }
 #endif
-        if (quiet && !pv && !chk && best > -MATE + MAXPLY && legal > 1) {
+        if (quiet && !pv && !chk && best > -(TB_SCORE_BASE - MAXPLY) && legal > 1) {
             if ((depth <= 4 && quiets >= optLmpBase + depth * depth) ||
                 (depth <= 3 && eval + optFutilityBase + optFutilitySlope * depth <= alpha)) {
                 if (!getGivesCheck()) return TM_CONT;
@@ -1095,7 +1093,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
         }
         int extension = 0;
         if (ply > 0 && m == ttMove && !excludedMove && depth >= 8 && ttHit &&
-            ttDepth >= depth - 3 && ttFlag != T_UPPER && abs(ttScore) < MATE - MAXPLY) {
+            ttDepth >= depth - 3 && ttFlag != T_UPPER && isNormalScore(ttScore)) {
 #ifdef GM_STATS
             td.stats.singularCalls++;
 #endif
@@ -1470,13 +1468,13 @@ static int think(Pos &root, bool quiet = false) {
             tsSharePm = rootShareAcc[mfrom(bestMove) * 64 + mto(bestMove)] * 1000 / tsIterNodes;
             tsSharePm = max(0LL, min(1000LL, tsSharePm));
         }
-        bool tsMateBand = abs(s) > MATE - MAXPLY;
-        bool tsPrevMate = tsHave1 && abs(tsScore1) > MATE - MAXPLY;
+        bool tsMateBand = isDecisiveScore(s);
+        bool tsPrevMate = tsHave1 && isDecisiveScore(tsScore1);
         tsStable = (havePrev && bestMove == prevBest) ? tsStable + 1 : 1; // spec count: reset to 1 on change
         int tsDrop1 = 0, tsDrop3 = 0;
         if (!tsMateBand && tsHave1 && !tsPrevMate) {
             tsDrop1 = tsScore1 - s;
-            if (tsHave3 && abs(tsScore3) <= MATE - MAXPLY) tsDrop3 = tsScore3 - s;
+            if (tsHave3 && isNormalScore(tsScore3)) tsDrop3 = tsScore3 - s;
         }
         int tsDropCp = max(0, max(tsDrop1, tsDrop3));
         long long tsSoftEff = tsSoftBase;
@@ -1500,7 +1498,7 @@ static int think(Pos &root, bool quiet = false) {
         // Section 7 legacy pair (score-drop extension once, capped by hardMs;
         // stable early stop): superseded when R26 master is on (spec §5 step 5);
         // unchanged baseline path when off. D3 gate as before.
-        bool cpPair = havePrev && abs(s) <= MATE - MAXPLY && abs(prevScore) <= MATE - MAXPLY;
+        bool cpPair = havePrev && isNormalScore(s) && isNormalScore(prevScore);
         if (!optTimeShare && optTimeMgmt && cpPair && !extended && prevScore - s > 60 && ms < hardMs / 2 && softMs < hardMs) {
             softMs = min(hardMs, softMs + softMs / 2); extended = true;
         }
