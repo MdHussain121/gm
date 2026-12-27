@@ -92,6 +92,14 @@ static constexpr int PAWN_TT_SIZE = 16384;
 static constexpr int PAWN_TT_MASK = PAWN_TT_SIZE - 1;
 static thread_local PawnEntry pawnTT[PAWN_TT_SIZE];
 
+#ifdef GM_STATS
+// Lightweight thread-local pointer hooks bound by search.h ThreadData::stats.
+// Compiled out completely when GM_STATS is undefined (zero overhead).
+static thread_local long long *gmPawnTTProbesPtr = nullptr;
+static thread_local long long *gmPawnTTHitsPtr = nullptr;
+static thread_local long long *gmPawnTTMissesPtr = nullptr;
+#endif
+
 static int evaluate(const Pos &p) {
     U64 wp = p.bb[PAWN], bp = p.bb[6 + PAWN];
     U64 pawnsAll = wp | bp;
@@ -112,9 +120,15 @@ static int evaluate(const Pos &p) {
     if (pawnsAll) {
         U64 pk = wp * 0x9E3779B97F4A7C15ULL ^ bp * 0xBF58476D1CE4E5B9ULL;
         pk ^= pk >> 32;
+#ifdef GM_STATS
+        if (gmPawnTTProbesPtr) (*gmPawnTTProbesPtr)++;
+#endif
         PawnEntry &pe = pawnTT[pk & PAWN_TT_MASK];
         uint8_t tag = (uint8_t)((optEvalPositional && optPosConnected) ? 2 : 1);
         if (pe.wp != wp || pe.bp != bp || pe.tag != tag) {
+#ifdef GM_STATS
+            if (gmPawnTTMissesPtr) (*gmPawnTTMissesPtr)++;
+#endif
             int pmg[2] = {0, 0}, peg[2] = {0, 0};
             uint8_t pf[2] = {0, 0};
             U64 pbb = 0;
@@ -152,6 +166,9 @@ static int evaluate(const Pos &p) {
             pe.pawnFiles[0] = pf[0]; pe.pawnFiles[1] = pf[1];
             pe.tag = tag;
         }
+#ifdef GM_STATS
+        else if (gmPawnTTHitsPtr) (*gmPawnTTHitsPtr)++;
+#endif
         mg[0] += pe.mgDiff; eg[0] += pe.egDiff;
         pawnFiles[0] = pe.pawnFiles[0]; pawnFiles[1] = pe.pawnFiles[1];
         passedPawns = pe.passed;
