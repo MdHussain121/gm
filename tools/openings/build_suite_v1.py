@@ -124,6 +124,10 @@ def main():
                 cur = ""
         if cur:
             mv_lines.append(cur + " *")
+        elif mv_lines:
+            mv_lines[-1] += " *"
+        else:
+            mv_lines.append("*")
         lines.extend(mv_lines)
         lines.append("")
 
