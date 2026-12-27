@@ -90,7 +90,8 @@ struct PawnEntry {
 };
 static constexpr int PAWN_TT_SIZE = 16384;
 static constexpr int PAWN_TT_MASK = PAWN_TT_SIZE - 1;
-static thread_local PawnEntry pawnTT[PAWN_TT_SIZE];
+static thread_local PawnEntry *gmPawnTTPtr = nullptr;
+static inline void bindPawnTT(PawnEntry *ptr) { gmPawnTTPtr = ptr; }
 
 #ifdef GM_STATS
 // Lightweight thread-local pointer hooks bound by search.h ThreadData::stats.
@@ -123,7 +124,7 @@ static int evaluate(const Pos &p) {
 #ifdef GM_STATS
         if (gmPawnTTProbesPtr) (*gmPawnTTProbesPtr)++;
 #endif
-        PawnEntry &pe = pawnTT[pk & PAWN_TT_MASK];
+        PawnEntry &pe = gmPawnTTPtr[pk & PAWN_TT_MASK];
         uint8_t tag = (uint8_t)((optEvalPositional && optPosConnected) ? 2 : 1);
         if (pe.wp != wp || pe.bp != bp || pe.tag != tag) {
 #ifdef GM_STATS

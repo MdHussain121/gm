@@ -142,6 +142,7 @@ struct alignas(64) ThreadData {
     int counterMove[2][64][64] = {};
     long long rootShareAcc[4096] = {}; // R26: per-iteration nodes by root move bucket
     long long seeEligibleCap = 0, seePrunedCap = 0, seeEligibleQuiet = 0, seePrunedQuiet = 0;
+    PawnEntry pawnTT[PAWN_TT_SIZE] = {};
 #ifdef GM_STATS
     GMStats stats;
 #endif
@@ -157,6 +158,9 @@ static inline void bindGMStats(ThreadData &td) {
 static ThreadData mainTD;
 static vector<unique_ptr<ThreadData>> helperTDs;
 static int optThreads = 1;
+static struct MainPawnTTBinder {
+    MainPawnTTBinder() { bindPawnTT(mainTD.pawnTT); }
+} mainPawnTTBinder;
 
 static U64 (&histKeys)[8192] = mainTD.histKeys;
 static int &histN = mainTD.histN;
@@ -1324,6 +1328,128 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
     return best;
 }
 
+static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, int prevMove, int chkArg, bool cutNode, int excludedMove, ThreadData &td, int pliesFromNull);
+
+// A-S15-02 (B-S8-S4): persistent RAII worker thread pool (replaces per-move spawn/join).
+struct WorkerPool {
+    mutex mtx;
+    condition_variable cvStart;
+    condition_variable cvDone;
+    vector<thread> threads;
+    uint64_t jobGen = 0;
+    int activeWorkers = 0;
+    bool shuttingDown = false;
+    Pos jobRoot;
+    int jobRootChk = 0;
+    int jobMaxDepth = 64;
+    int jobDeltaBase = 20;
+
+    void workerLoop(int idx) {
+        ThreadData &htd = *helperTDs[idx];
+        bindPawnTT(htd.pawnTT);
+#ifdef GM_STATS
+        bindGMStats(htd);
+#endif
+        uint64_t seenGen = 0;
+        for (;;) {
+            Pos hRoot;
+            int hRootChk, hMaxDepth, hDeltaBase;
+            {
+                unique_lock<mutex> lk(mtx);
+                cvStart.wait(lk, [&] { return shuttingDown || jobGen != seenGen; });
+                if (shuttingDown) return;
+                seenGen = jobGen;
+                hRoot = jobRoot;
+                hRootChk = jobRootChk;
+                hMaxDepth = jobMaxDepth;
+                hDeltaBase = jobDeltaBase + ((idx + 1) % 3) * 5;
+            }
+            int hScore = 0;
+            for (int depth = 1; depth <= hMaxDepth; depth++) {
+                if (stopFlag.load(memory_order_relaxed)) break;
+                if (depth > 1 && depth < hMaxDepth && ((depth + htd.threadId) & 1) == 0) continue;
+                int alpha = -INF, beta = INF, delta = hDeltaBase;
+                if (depth >= 5) { alpha = max(hScore - delta, -INF); beta = min(hScore + delta, INF); }
+                int s = 0;
+                for (;;) {
+                    s = search(hRoot, depth, alpha, beta, 0, false, 0, hRootChk, false, 0, htd);
+                    if (stopFlag.load(memory_order_relaxed)) break;
+                    if (s <= alpha) { beta = (alpha + beta) / 2; alpha = max(alpha - delta, -INF); delta *= 2; }
+                    else if (s >= beta) { beta = min(beta + delta, INF); delta *= 2; }
+                    else break;
+                    if (delta > 800) { alpha = -INF; beta = INF; }
+                }
+                if (stopFlag.load(memory_order_relaxed)) break;
+                hScore = s;
+                htd.reportedNodes.store(htd.nodes, memory_order_relaxed);
+            }
+            htd.reportedNodes.store(htd.nodes, memory_order_relaxed);
+            {
+                lock_guard<mutex> lk(mtx);
+                if (--activeWorkers == 0) cvDone.notify_all();
+            }
+        }
+    }
+
+    void ensureSize(int n) {
+        if ((int)threads.size() == n) return;
+        if (n < (int)threads.size()) {
+            shutdown();
+        }
+        while ((int)threads.size() < n) {
+            int idx = (int)threads.size();
+            try {
+                threads.emplace_back([this, idx]() { workerLoop(idx); });
+            } catch (...) {
+                break;
+            }
+        }
+    }
+
+    void start(int numHelpers, const Pos &root, int rootChk, int maxD, int deltaBase) {
+        ensureSize(numHelpers);
+        int n = (int)threads.size();
+        if (n <= 0) return;
+        {
+            lock_guard<mutex> lk(mtx);
+            jobRoot = root;
+            jobRootChk = rootChk;
+            jobMaxDepth = maxD;
+            jobDeltaBase = deltaBase;
+            activeWorkers = n;
+            jobGen++;
+        }
+        cvStart.notify_all();
+    }
+
+    void waitDone() {
+        unique_lock<mutex> lk(mtx);
+        if (activeWorkers == 0) return;
+        stopFlag.store(true, memory_order_relaxed);
+        cvDone.wait(lk, [&] { return activeWorkers == 0; });
+    }
+
+    void shutdown() {
+        {
+            lock_guard<mutex> lk(mtx);
+            if (threads.empty()) { shuttingDown = false; return; }
+            shuttingDown = true;
+            stopFlag.store(true, memory_order_relaxed);
+        }
+        cvStart.notify_all();
+        for (auto &t : threads) if (t.joinable()) t.join();
+        threads.clear();
+        {
+            lock_guard<mutex> lk(mtx);
+            shuttingDown = false;
+            activeWorkers = 0;
+        }
+    }
+
+    ~WorkerPool() { shutdown(); }
+};
+static WorkerPool workerPool;
+
 static int think(Pos &root, bool quiet = false) {
     // Section 7: stopFlag is cleared by the CALLER (UCI `go` handler before thread
     // spawn; bench/play loops before calling) -- NOT here. Clearing at entry raced
@@ -1331,6 +1457,7 @@ static int think(Pos &root, bool quiet = false) {
     // this clear undid it and the search ran on).
     t0 = chrono::steady_clock::now(); mainTD.nodes = 0; mainTD.reportedNodes.store(0, memory_order_relaxed);
     pvLen[0] = 0; lastCompletedPVLen = 0; // A-S2-03 / B-S9-A3: prevent stale ponder leak
+    bindPawnTT(mainTD.pawnTT);
 #ifdef GM_STATS
     bindGMStats(mainTD);
 #endif
@@ -1353,24 +1480,25 @@ static int think(Pos &root, bool quiet = false) {
     if (rootFilterN > 0) for (int i = 0; i < legalCount; i++) if (moveInSet(mv[i], rootFilterMoves, rootFilterN)) { bestMove = mv[i]; break; }
     if (legalCount == 1) { thinkScore = 0; return onlyMove; } // S7 instant move: no search can change it (nodes stay 0); under a nonempty legal-intersected filter the sole move is in-filter by construction
     int rootChk = rootPi.checkers ? 1 : 0;
-    vector<thread> workers;
-    struct WorkerJoinGuard {
-        vector<thread> &ws;
-        ~WorkerJoinGuard() {
-            if (!ws.empty()) {
-                stopFlag.store(true, memory_order_relaxed);
-                for (auto &w : ws) if (w.joinable()) w.join();
-            }
+    struct WorkerPoolGuard {
+        WorkerPool &pool;
+        bool active = false;
+        ~WorkerPoolGuard() {
+            if (active) pool.waitDone();
         }
-    } workerGuard{workers};
+    } workerGuard{workerPool, false};
     if (optThreads > 1) {
-        try {
-            while ((int)helperTDs.size() < optThreads - 1) helperTDs.push_back(make_unique<ThreadData>());
-        } catch (...) {
-            // Keep however many helperTDs were allocated.
+        int wantHelpers = optThreads - 1;
+        if ((int)helperTDs.size() != wantHelpers) {
+            workerPool.shutdown();
+            try {
+                while ((int)helperTDs.size() < wantHelpers) helperTDs.push_back(make_unique<ThreadData>());
+            } catch (...) {
+                // Keep however many helperTDs were allocated.
+            }
+            if ((int)helperTDs.size() > wantHelpers) helperTDs.resize(wantHelpers);
         }
-        int numHelpers = min(optThreads - 1, (int)helperTDs.size());
-        if ((int)helperTDs.size() > numHelpers) helperTDs.resize(numHelpers);
+        int numHelpers = (int)helperTDs.size();
         for (int i = 0; i < numHelpers; i++) {
             ThreadData &htd = *helperTDs[i];
             htd.threadId = i + 1;
@@ -1382,42 +1510,12 @@ static int think(Pos &root, bool quiet = false) {
             htd.histN = mainTD.histN;
             memcpy(htd.histKeys, mainTD.histKeys, (size_t)mainTD.histN * sizeof(U64));
         }
-        try {
-            workers.reserve(numHelpers);
-            for (int i = 0; i < numHelpers; i++) {
-                workers.emplace_back([&, i]() {
-                    ThreadData &htd = *helperTDs[i];
-#ifdef GM_STATS
-                    bindGMStats(htd);
-#endif
-                    Pos hRoot = root;
-                    int hScore = 0;
-                    int hDeltaBase = optAspirationDelta + ((i + 1) % 3) * 5;
-                    for (int depth = 1; depth <= maxDepth; depth++) {
-                        if (stopFlag.load(memory_order_relaxed)) break;
-                        if (depth > 1 && depth < maxDepth && ((depth + htd.threadId) & 1) == 0) continue;
-                        int alpha = -INF, beta = INF, delta = hDeltaBase;
-                        if (depth >= 5) { alpha = max(hScore - delta, -INF); beta = min(hScore + delta, INF); }
-                        int s = 0;
-                        for (;;) {
-                            s = search(hRoot, depth, alpha, beta, 0, false, 0, rootChk, false, 0, htd);
-                            if (stopFlag.load(memory_order_relaxed)) break;
-                            if (s <= alpha) { beta = (alpha + beta) / 2; alpha = max(alpha - delta, -INF); delta *= 2; }
-                            else if (s >= beta) { beta = min(beta + delta, INF); delta *= 2; }
-                            else break;
-                            if (delta > 800) { alpha = -INF; beta = INF; }
-                        }
-                        if (stopFlag.load(memory_order_relaxed)) break;
-                        hScore = s;
-                        htd.reportedNodes.store(htd.nodes, memory_order_relaxed);
-                    }
-                    htd.reportedNodes.store(htd.nodes, memory_order_relaxed);
-                });
-            }
-        } catch (...) {
-            // Fall back to however many workers started successfully.
+        if (numHelpers > 0) {
+            workerPool.start(numHelpers, root, rootChk, maxDepth, optAspirationDelta);
+            workerGuard.active = true;
         }
-    } else {
+    } else if (!helperTDs.empty()) {
+        workerPool.shutdown();
         helperTDs.clear();
     }
     int score = 0;
@@ -1562,9 +1660,9 @@ static int think(Pos &root, bool quiet = false) {
         tsScore3 = tsScore2; tsHave3 = tsHave2; tsScore2 = tsScore1; tsHave2 = tsHave1; tsScore1 = s; tsHave1 = true; tsCompleted++;
         prevScore = s; prevBest = bestMove; havePrev = true;
     }
-    if (!workers.empty()) {
-        stopFlag = true;
-        for (auto &w : workers) w.join();
+    if (workerGuard.active) {
+        workerPool.waitDone();
+        workerGuard.active = false;
     }
     mainTD.reportedNodes.store(mainTD.nodes, memory_order_relaxed);
     thinkScore = score;
