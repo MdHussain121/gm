@@ -285,18 +285,16 @@ static int tbCountFiles(const string &pathStr) {
 // (Re)initialise the tablebase from a SyzygyPath value. Caller MUST have
 // stopSearch()'d (tb_init frees tables; concurrent probes would race).
 // Always prints the UCI info line; empty/<empty>/bad paths disable probing.
-static void tbSetPath(const string &pathStr) {
+static void tbSetPath(const string &pathStr, bool quiet = false) {
     optSyzygyPath = pathStr;
     if (pathStr.empty() || pathStr == "<empty>") {
         tb_init("");
         tbEnabled = false;
-        printf("info string Found 0 tablebases\n");
-        fflush(stdout);
+        if (!quiet) { printf("info string Found 0 tablebases\n"); fflush(stdout); }
         return;
     }
     tb_init(pathStr.c_str());
     int n = tbCountFiles(pathStr);
     tbEnabled = (TB_LARGEST > 0 && n > 0);
-    printf("info string Found %d tablebases\n", n);
-    fflush(stdout);
+    if (!quiet) { printf("info string Found %d tablebases\n", n); fflush(stdout); }
 }

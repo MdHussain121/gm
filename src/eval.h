@@ -264,7 +264,7 @@ static int evaluate(const Pos &p) {
                         int dOwn = max(abs((ksq[c] & 7) - (stopSq & 7)), abs((ksq[c] >> 3) - (stopSq >> 3)));
                         int dOpp = max(abs((ksq[c ^ 1] & 7) - (stopSq & 7)), abs((ksq[c ^ 1] >> 3) - (stopSq >> 3)));
                         int kBonus = (dOpp * 5 - dOwn * 3) * (rank - 2);
-                        eg[c] += (optPasserTune && enemyBlocked) ? (kBonus / 2) : kBonus;
+                        eg[c] += (optPasserTune && enemyBlocked && kBonus > 0) ? (kBonus / 2) : kBonus;
                     }
                 }
                 if (pawnAtt[c ^ 1][sq] & ownP) { mg[c] += rank * 2; eg[c] += rank * 4; }
@@ -289,7 +289,7 @@ static int evaluate(const Pos &p) {
             }
         }
         U64 bish = p.bb[c * 6 + BISHOP];
-        if (bish & (bish - 1)) { mg[c] += 28; eg[c] += 50; }
+        if ((bish & 0x55AA55AA55AA55AAULL) && (bish & 0xAA55AA55AA55AA55ULL)) { mg[c] += 28; eg[c] += 50; }
     }
     for (int c = 0; c < 2; c++) {
         if (ksq[c] >= 0 && kingAtkCnt[c] >= 2) mg[c] -= min(kingAtkW[c] * kingAtkW[c] * 3 / 4, 250);

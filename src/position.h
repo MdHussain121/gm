@@ -15,8 +15,9 @@ struct Pos {
     U64 bb[12], occ[2], all;
     U64 key;
     uint8_t mb[64];
-    int16_t mgNet, egNet;
-    uint8_t side, castle, half, phase;
+    int32_t mgNet, egNet;
+    uint16_t phase;
+    uint8_t side, castle, half;
     int8_t ep;
 };
 static inline void addPiece(Pos &p, int pc, int sq) {
@@ -281,18 +282,24 @@ static bool parseFenStrict(Pos &p, const string &fen) {
         }
     }
     if (r != 0 || f != 8 || kings[WHITE] != 1 || kings[BLACK] != 1) return false;
-    // castling: "-" or chars subset of KQkq
+    // castling: "-" or unique chars in KQkq order (A-S1-03)
     p.castle = 0;
     if (tok[2] != "-") {
+        int lastIdx = -1;
         for (char ch : tok[2]) {
-            if (ch == 'K') p.castle |= 1; else if (ch == 'Q') p.castle |= 2;
-            else if (ch == 'k') p.castle |= 4; else if (ch == 'q') p.castle |= 8;
+            int idx = -1;
+            if (ch == 'K') { idx = 0; p.castle |= 1; }
+            else if (ch == 'Q') { idx = 1; p.castle |= 2; }
+            else if (ch == 'k') { idx = 2; p.castle |= 4; }
+            else if (ch == 'q') { idx = 3; p.castle |= 8; }
             else return false;
+            if (idx <= lastIdx) return false; // duplicate or out-of-order
+            lastIdx = idx;
         }
     }
     // en passant: "-" or file a-h, rank 6 (white to move) / 3 (black to move),
-    // EP square empty, and the pawn that double-pushed present behind it
-    // (rank 5 black pawn when white is to move, rank 4 white pawn when black is).
+    // EP square empty, double-pushed pawn present behind it, and pawn origin
+    // square empty (A-S1-03).
     p.ep = -1;
     if (tok[3] != "-") {
         if (tok[3].size() != 2) return false;
@@ -301,6 +308,8 @@ static bool parseFenStrict(Pos &p, const string &fen) {
         if (ef < 0 || ef > 7 || tok[3][1] != needRank) return false;
         p.ep = (int8_t)(ef + (needRank - '1') * 8);
         if (p.mb[p.ep] != EMPTY) return false;
+        int origin = ef + (p.side == WHITE ? 6 : 1) * 8;
+        if (p.mb[origin] != EMPTY) return false;
         int behind = ef + (p.side == WHITE ? 4 : 3) * 8;
         int pushedPc = (p.side == WHITE ? BLACK : WHITE) * 6 + PAWN;
         if (p.mb[behind] != pushedPc) return false;
@@ -320,10 +329,15 @@ static bool parseFenStrict(Pos &p, const string &fen) {
     return true;
 }
 
-static void setFen(Pos &p, const string &fen) {
+static bool setFen(Pos &p, const string &fen) {
     Pos q;
-    if (!parseFenStrict(q, fen)) parseFenStrict(q, STARTPOS_FEN); // cannot fail
+    if (!parseFenStrict(q, fen)) {
+        parseFenStrict(q, STARTPOS_FEN); // cannot fail
+        p = q;
+        return false;
+    }
     p = q;
+    return true;
 }
 
 // Applies a known-legal move to `p` without post-move self-check validation.

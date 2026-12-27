@@ -715,8 +715,9 @@ static int qsearch(Pos &p, int alpha, int beta, int ply, int chkArg, int pvQSArg
         if (td.threadId == 0) {
             bool timeUp = elapsedMs() > hardMs;
             if (!timeUp && ponderHitFlag.load(memory_order_acquire)) {
-                long long hitMs = (chrono::steady_clock::now().time_since_epoch().count() - ponderHitTimeNs.load(memory_order_relaxed)) / 1000000LL;
-                if (hitMs > savedPonderHard) timeUp = true;
+                long long nowNs = chrono::duration_cast<chrono::nanoseconds>(chrono::steady_clock::now().time_since_epoch()).count();
+                long long hitMs = (nowNs - ponderHitTimeNs.load(memory_order_relaxed)) / 1000000LL;
+                if (hitMs > savedPonderHard || hitMs > savedPonderSoft) timeUp = true;
             }
             if (timeUp || (nodeLimit && totalNodes() >= nodeLimit)) stopFlag = true;
         } else if (nodeLimit && totalNodes() >= nodeLimit) {
@@ -908,8 +909,9 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
         if (td.threadId == 0) {
             bool timeUp = elapsedMs() > hardMs;
             if (!timeUp && ponderHitFlag.load(memory_order_acquire)) {
-                long long hitMs = (chrono::steady_clock::now().time_since_epoch().count() - ponderHitTimeNs.load(memory_order_relaxed)) / 1000000LL;
-                if (hitMs > savedPonderHard) timeUp = true;
+                long long nowNs = chrono::duration_cast<chrono::nanoseconds>(chrono::steady_clock::now().time_since_epoch()).count();
+                long long hitMs = (nowNs - ponderHitTimeNs.load(memory_order_relaxed)) / 1000000LL;
+                if (hitMs > savedPonderHard || hitMs > savedPonderSoft) timeUp = true;
             }
             if (timeUp || (nodeLimit && totalNodes() >= nodeLimit)) stopFlag = true;
         } else if (nodeLimit && totalNodes() >= nodeLimit) {
@@ -1440,13 +1442,14 @@ static int think(Pos &root, bool quiet = false) {
         if (stopFlag) break;
         if (ponderHitFlag.exchange(false, memory_order_acquire)) {
             long long hitNs = ponderHitTimeNs.load(memory_order_relaxed);
-            t0 = chrono::steady_clock::time_point(chrono::nanoseconds(hitNs));
+            t0 = chrono::steady_clock::time_point(chrono::duration_cast<chrono::steady_clock::duration>(chrono::nanoseconds(hitNs)));
             softMs = savedPonderSoft;
             hardMs = savedPonderHard;
             tsSoftBase = savedPonderSoft;
             tsHardBase = savedPonderHard;
             tsEligibleGo = savedPonderTsEligible;
             extended = false;
+            igPrevMs = 0; igPrevDur = 0; igLastNodes = nodes;
         }
         score = s;
         if (pvLen[0] > 0) bestMove = pvTable[0][0];
@@ -1454,10 +1457,16 @@ static int think(Pos &root, bool quiet = false) {
         long long ms = elapsedMs();
         long long totN = totalNodes();
         if (!quiet) {
+            long long nps;
+            if (ms > 0) nps = totN * 1000 / ms;
+            else {
+                long long us = max(1LL, (long long)chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now() - t0).count());
+                nps = totN * 1000000 / us;
+            }
             printf("info depth %d score ", depth);
             if (abs(s) > MATE - MAXPLY) printf("mate %d", (s > 0 ? (MATE - s + 1) / 2 : -(MATE + s) / 2));
             else printf("cp %d", s);
-            printf(" nodes %lld nps %lld time %lld pv", totN, ms ? totN * 1000 / ms : totN, ms);
+            printf(" nodes %lld nps %lld time %lld pv", totN, nps, ms);
             for (int i = 0; i < pvLen[0]; i++) printf(" %s", moveStr(pvTable[0][i]).c_str());
             printf("\n");
 #ifdef GM_STATS
