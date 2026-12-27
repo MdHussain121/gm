@@ -1214,6 +1214,17 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
                 swap(mvSc[i], mvSc[bi]); swap(capMv[i], capMv[bi]);
                 int m = capMv[i];
                 int curSc = mvSc[i];
+                if (!piInit) { initPinInfo(p, pi, chk ? 1 : 0); piInit = true; }
+                if (!isLegalMove(p, m, pi)) {
+#ifdef GM_STATS
+                    td.stats.stage1PickedCaps++;
+                    td.stats.stage1IllegalCaps++;
+#endif
+                    continue;
+                }
+#ifdef GM_STATS
+                td.stats.stage1PickedCaps++;
+#endif
                 bool isCap = (m & EPF) || p.mb[mto(m)] != EMPTY || mpromo(m);
                 int seeHint = SEE_HINT_UNKNOWN;
 #if GM_SEE
@@ -1224,13 +1235,6 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
                         capMv[nBad] = m; mvSc[nBad] = optOrderTune ? (s * 16 + curSc / 16) : (curSc + max(s, -1600) / 8); mvSee[nBad] = s; nBad++;
                         continue;
                     }
-                }
-#endif
-#ifdef GM_STATS
-                {
-                    td.stats.stage1PickedCaps++;
-                    PinInfo piStat; initPinInfo(p, piStat, chk ? 1 : 0);
-                    if (!isLegalMove(p, m, piStat)) td.stats.stage1IllegalCaps++;
                 }
 #endif
                 int res = tryMove(m, seeHint);
