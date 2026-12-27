@@ -492,6 +492,7 @@ static void uciLoop() {
             stopSearch(); ttClear(); memset(history, 0, sizeof history);
             for (auto &h : helperTDs) memset(h->history, 0, sizeof h->history);
             lastMateValid = false; // Phase 3: expire verified-mate state on new game
+            pvLen[0] = 0; lastCompletedPVLen = 0;
             setFen(gamePos, START); resetHist();
             gamePly = 0; gameIsStandardStart = true;
             initialBookTcMs = 0;
@@ -876,12 +877,12 @@ static void uciLoop() {
                     else if (tbInstantHit) printf("info depth 0 score cp %d nodes 0 time 0 pv %s\n", tbInstantScore, moveStr(instantMove).c_str());
                     else printf("info depth 0 score cp 0 nodes 0 time 0 pv %s\n", moveStr(instantMove).c_str());
                     fflush(stdout);
-                    m = instantMove; nodes = 0; pvLen[0] = 0;
+                    m = instantMove; nodes = 0; pvLen[0] = 0; lastCompletedPVLen = 0;
                     thinkScore = instantIsMate ? MATE - (2 * instantMateMoves - 1) : (tbInstantHit ? tbInstantScore : 0);
                     rootFilterN = 0; searchMovesN = 0; // go done; drop filters (next go resets regardless)
                 } else {
                     instantStageActive = stageActive; // Phase 3 stage-7 gate: UCI timed thread only
-                    if (ponder) pvLen[0] = 0; // F8: drop any stale PV so a short-circuit think() cannot leak a previous search's ponder move
+                    if (ponder) { pvLen[0] = 0; lastCompletedPVLen = 0; } // F8: drop any stale PV so a short-circuit think() cannot leak a previous search's ponder move
                     m = think(root);
                     instantStageActive = false;
                     rootFilterN = 0; searchMovesN = 0; // search done; drop the root filter (handler's, stage-4's or searchmoves) before reporting

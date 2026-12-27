@@ -62,20 +62,25 @@ int main() {
     //    and pliesFromNull bounds repetition scan
     {
         Pos p;
-        // White has mate-like huge advantage (extra queen), halfmove clock 99.
+        // Legal position: White extra queen, Black NOT in check, halfmove clock 99.
         // Searching at depth 4 must NOT return 0 via a null move pushing half to 100.
-        setFen(p, "4k3/8/8/8/4Q3/8/8/4K2R w - - 99 50");
+        bool fenOk = parseFenStrict(p, "4k3/8/8/8/3Q4/8/8/4K2R w - - 99 50");
+        check(fenOk && p.half == 99, "A-S2-02_valid_half99_fen", "half=" + to_string(p.half));
         histN = 1; histKeys[0] = p.key;
         stopFlag = false; softMs = hardMs = 1LL << 40; nodeLimit = 0;
         t0 = chrono::steady_clock::now();
         ttClear();
         int s = search(p, 4, -INF, INF, 0, true);
-        // Repetition scan test: put p.key twice in histKeys, search with pliesFromNull=0
+        // Repetition scan test: put p.key in histKeys 4 plies back, compare pliesFromNull=0 vs 4
         histN = 5;
-        histKeys[0] = p.key; histKeys[1] = 1; histKeys[2] = p.key; histKeys[3] = 2; histKeys[4] = p.key;
+        histKeys[0] = p.key; histKeys[1] = 1; histKeys[2] = 2; histKeys[3] = 3; histKeys[4] = p.key;
+        ttClear();
         int sNoRep = search(p, 1, -INF, INF, 1, false, 0, -1, false, 0, mainTD, 0);
+        ttClear();
+        int sWithRep = search(p, 1, -INF, INF, 1, false, 0, -1, false, 0, mainTD, 4);
         check(s != 0, "A-S2-02_half99_null_no_false_draw", "score=" + to_string(s));
         check(sNoRep != 0, "A-S2-02_pliesFromNull_blocks_rep", "score=" + to_string(sNoRep));
+        check(sWithRep == 0, "A-S2-02_pliesFromNull4_sees_rep", "score=" + to_string(sWithRep));
     }
 
     // 5. A-S5-04: bishop pair bonus only for opposite-color bishops
