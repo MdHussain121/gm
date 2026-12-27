@@ -29,16 +29,23 @@ LDFLAGS  ?= -pthread
 TB_SRC   := src/fathom/tbprobe.c
 TB_INC   := -Isrc/fathom
 TB_OBJ   := tbprobe.o
-TB_CFLAGS ?= -O2 -std=c99 -Wall
+TB_CFLAGS ?= -O3 -DNDEBUG -std=c99 -Wall
+
+# Optional hardware POPCNT on portable x86-64 builds (do NOT pass on arm64):
+#   make POPCNT=1        # adds -mpopcnt to CXXFLAGS/TB_CFLAGS on x86_64 hosts
+ifeq ($(POPCNT),1)
+  override CXXFLAGS += -mpopcnt
+  override TB_CFLAGS += -mpopcnt
+endif
 
 ifeq ($(V3),1)
   override CXXFLAGS += -O3 -march=x86-64-v3
-  override TB_CFLAGS := -O3 -march=x86-64-v3 -std=c99 -Wall
+  override TB_CFLAGS := -O3 -DNDEBUG -march=x86-64-v3 -std=c99 -Wall
 endif
 
 ifeq ($(NATIVE),1)
   override CXXFLAGS += -O3 -march=native
-  override TB_CFLAGS := -O3 -march=native -std=c99 -Wall
+  override TB_CFLAGS := -O3 -DNDEBUG -march=native -std=c99 -Wall
 endif
 
 SRC := gm.cpp
@@ -99,12 +106,12 @@ bench: gm$(EXEEXT)
 # portable Haswell+/Zen+). PGO (2.93M NPS), PGO+LTO (2.86M NPS), and clang++
 # (2.83M NPS native, 2.74M PGO) were all measured slower and are not recommended.
 release:
-	$(CC) -O3 -march=native -std=c99 -Wall $(TB_INC) -c $(TB_SRC) -o $(TB_OBJ)
-	$(CXX) -O3 -march=native -std=c++17 -Wall -Wextra -o gm_release$(EXEEXT) $(SRC) $(TB_OBJ) $(LDFLAGS)
+	$(CC) -O3 -DNDEBUG -march=native -std=c99 -Wall $(TB_INC) -c $(TB_SRC) -o $(TB_OBJ)
+	$(CXX) -O3 -DNDEBUG -march=native -std=c++17 -Wall -Wextra -o gm_release$(EXEEXT) $(SRC) $(TB_OBJ) $(LDFLAGS)
 
 v3:
-	$(CC) -O3 -march=x86-64-v3 -std=c99 -Wall $(TB_INC) -c $(TB_SRC) -o $(TB_OBJ)
-	$(CXX) -O3 -march=x86-64-v3 -std=c++17 -Wall -Wextra -o gm_v3$(EXEEXT) $(SRC) $(TB_OBJ) $(LDFLAGS)
+	$(CC) -O3 -DNDEBUG -march=x86-64-v3 -std=c99 -Wall $(TB_INC) -c $(TB_SRC) -o $(TB_OBJ)
+	$(CXX) -O3 -DNDEBUG -march=x86-64-v3 -std=c++17 -Wall -Wextra -o gm_v3$(EXEEXT) $(SRC) $(TB_OBJ) $(LDFLAGS)
 
 debug:
 	$(CC) -O0 -g -std=c99 -Wall $(TB_INC) -c $(TB_SRC) -o $(TB_OBJ)
@@ -121,5 +128,6 @@ tsan:
 ifeq ($(OS),Windows_NT)
 	@echo "error: TSan unavailable on windows-msvc (measured: clang++ unsupported option '-fsanitize=thread')" && exit 1
 else
-	"$(CLANG)" -O1 -g -std=c++17 -fsanitize=thread -o gm_tsan$(EXEEXT) $(SRC) $(LDFLAGS)
+	"$(CLANG)" -x c -O1 -g -fsanitize=thread $(TB_INC) -c $(TB_SRC) -o tbprobe_tsan.o
+	"$(CLANG)" -O1 -g -std=c++17 -fsanitize=thread -o gm_tsan$(EXEEXT) $(SRC) tbprobe_tsan.o $(LDFLAGS)
 endif

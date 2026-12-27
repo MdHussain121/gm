@@ -38,7 +38,7 @@ jobs:
       - name: Build (portable, -Wpedantic)
         run: |
           make clean
-          make PY=python CXXFLAGS="-O2 -std=c++17 -Wall -Wextra -Wpedantic"
+          make PY=python CXXFLAGS="-O3 -std=c++17 -Wall -Wextra -Wpedantic"
 
       - name: Bench signature invariant
         run: |
@@ -74,7 +74,7 @@ jobs:
       - name: Build (Clang, portable)
         run: |
           make clean
-          make PY=python CXX=clang++ CXXFLAGS="-O2 -std=c++17 -Wall -Wextra -Wpedantic"
+          make PY=python CXX=clang++ CXXFLAGS="-O3 -std=c++17 -Wall -Wextra -Wpedantic"
 
       - name: Bench signature invariant + UCI smoke
         run: |
@@ -106,7 +106,7 @@ jobs:
         shell: msys2 {0}
         run: |
           set -e
-          make PY=python CXXFLAGS="-O2 -std=c++17 -Wall -Wextra -Wpedantic"
+          make PY=python CXXFLAGS="-O3 -std=c++17 -Wall -Wextra -Wpedantic"
           ./gm.exe bench 12 > bench.txt
           tail -n 1 bench.txt
           grep -q "bench-signature 52bd11a23cf308b2" bench.txt

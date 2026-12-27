@@ -16,6 +16,7 @@ set_source_files_properties(src/fathom/tbprobe.c PROPERTIES LANGUAGE C)
 set_source_files_properties(src/fathom/tbchess.c PROPERTIES HEADER_FILE_ONLY ON)
 target_sources(gm PRIVATE
   src/types.h src/bitboards.h src/position.h src/syzygy.h src/eval.h src/search.h src/uci.h
+  src/book.h src/book_random.h
   src/fathom/tbprobe.h src/fathom/tbconfig.h src/fathom/stdendian.h src/fathom/tbchess.c)
 find_package(Threads REQUIRED)
 target_link_libraries(gm PRIVATE Threads::Threads)
@@ -34,7 +35,9 @@ else()
   if(NOT CMAKE_BUILD_TYPE)
     # Portable default (mirrors Makefile): -O3, no -march. Measured vs former
     # -O2 default (-3.9% median ms, 7/8 pairs, development host).
-    target_compile_options(gm PRIVATE -O3)
+    target_compile_options(gm PRIVATE -O3 -DNDEBUG)
+  elseif(CMAKE_BUILD_TYPE STREQUAL "Release" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(gm PRIVATE -DNDEBUG)
   endif()
 endif()
 
