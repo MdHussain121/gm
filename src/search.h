@@ -134,10 +134,9 @@ struct alignas(64) ThreadData {
     int threadId = 0;
     long long nodes = 0;
     atomic<long long> reportedNodes{0};
-    U64 histKeys[8192] = {};
     int histN = 0; // Section 7: enlarged + applyMove() headroom guard (see there)
     int killers[MAXPLY + 2][2] = {};
-    int history[2][64][64] = {};
+    int16_t history[2][64][64] = {};
     int pvTable[MAXPLY + 2][MAXPLY + 2] = {};
     int pvLen[MAXPLY + 2] = {};
     int counterMove[2][64][64] = {};
@@ -145,6 +144,7 @@ struct alignas(64) ThreadData {
 #ifdef GM_PROBE
     long long seeEligibleCap = 0, seePrunedCap = 0, seeEligibleQuiet = 0, seePrunedQuiet = 0;
 #endif
+    U64 histKeys[8192] = {};
     PawnEntry pawnTT[PAWN_TT_SIZE] = {};
 #ifdef GM_STATS
     GMStats stats;
@@ -168,7 +168,7 @@ static struct MainPawnTTBinder {
 static U64 (&histKeys)[8192] = mainTD.histKeys;
 static int &histN = mainTD.histN;
 static int (&killers)[MAXPLY + 2][2] = mainTD.killers;
-static int (&history)[2][64][64] = mainTD.history;
+static int16_t (&history)[2][64][64] = mainTD.history;
 static int (&pvTable)[MAXPLY + 2][MAXPLY + 2] = mainTD.pvTable;
 static int (&pvLen)[MAXPLY + 2] = mainTD.pvLen;
 static int (&counterMove)[2][64][64] = mainTD.counterMove;
@@ -891,12 +891,12 @@ static void recordQuietCutoff(ThreadData &td, int us, int m, int prevMove, int d
     int bonus = optHistoryTune ? min(16 * depth * depth, 2048) : min(depth * depth, 400);
     bool recorded = false;
     for (int k = 0; k < nq; k++) {
-        int qm = quietList[k]; int &h = td.history[us][mfrom(qm)][mto(qm)];
+        int qm = quietList[k]; int16_t &h = td.history[us][mfrom(qm)][mto(qm)];
         int b = (qm == m) ? bonus : -bonus;
         if (qm == m) recorded = true;
-        h += b - h * abs(b) / 16384;
+        h = (int16_t)(h + b - h * abs(b) / 16384);
     }
-    if (!recorded) { int &h = td.history[us][mfrom(m)][mto(m)]; h += bonus - h * bonus / 16384; }
+    if (!recorded) { int16_t &h = td.history[us][mfrom(m)][mto(m)]; h = (int16_t)(h + bonus - h * bonus / 16384); }
 }
 
 static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, int prevMove = 0, int chkArg = -1, bool cutNode = false, int excludedMove = 0, ThreadData &td = mainTD, int pliesFromNull = 100) {
