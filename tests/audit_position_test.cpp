@@ -52,11 +52,11 @@ int main() {
     {
         Pos p;
         bool ok = parseFenStrict(p, "8/8/4k3/8/8/3K4/8/3Q4 w - - 2147483647 1");
-        check("halfmove-intmax-clamped", ok && p.half == 1000000 && p.mb[3] == WHITE * 6 + QUEEN,
+        check("halfmove-intmax-clamped", ok && p.half == 200 && p.mb[3] == WHITE * 6 + QUEEN,
               "ok=" + to_string(ok) + " half=" + to_string(p.half));
         Pos p2;
         bool ok2 = parseFenStrict(p2, "8/8/4k3/8/8/3K4/8/3Q4 w - - 9999999999 1");
-        check("halfmove-huge-clamped", ok2 && p2.half == 1000000 && p2.mb[3] == WHITE * 6 + QUEEN,
+        check("halfmove-huge-clamped", ok2 && p2.half == 200 && p2.mb[3] == WHITE * 6 + QUEEN,
               "ok=" + to_string(ok2) + " half=" + to_string(p2.half));
         Pos p3;
         bool ok3 = parseFenStrict(p3, "8/8/4k3/8/8/3K4/8/3Q4 w - - 0 9999999999");
