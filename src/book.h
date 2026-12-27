@@ -100,6 +100,7 @@ static void bookLoad() {
         fflush(stdout);
         return;
     }
+    try {
     ifstream in(optBookFile, ios::binary | ios::ate);
     if (!in) {
         printf("info string OwnBook: cannot open book file '%s' (book disabled)\n", optBookFile.c_str());
@@ -151,6 +152,12 @@ static void bookLoad() {
     bookLoaded = true;
     printf("info string OwnBook: loaded %zu entries from '%s'\n", bookEntries.size(), optBookFile.c_str());
     fflush(stdout);
+    } catch (...) {
+        vector<BookEntry>().swap(bookEntries);
+        bookLoaded = false;
+        printf("info string OwnBook: exception loading book file '%s' (book disabled)\n", optBookFile.c_str());
+        fflush(stdout);
+    }
 }
 
 // Match a raw Polyglot move against the legal moves of p (genMoves +

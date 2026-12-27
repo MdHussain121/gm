@@ -235,7 +235,12 @@ static int verifiedMateMove(const Pos &cur, int &mateMovesOut) {
     int expected = MATE - remaining; // winning mate score from the side to move now
     long long savedNodeLim = nodeLimit, savedSoft = softMs, savedHard = hardMs;
     int savedHistN = histN, savedPVLen[MAXPLY + 2];
-    vector<int> savedPV((MAXPLY + 2) * (MAXPLY + 2));
+    vector<int> savedPV;
+    try {
+        savedPV.resize((MAXPLY + 2) * (MAXPLY + 2));
+    } catch (...) {
+        return 0;
+    }
     memcpy(savedPV.data(), pvTable, sizeof pvTable); memcpy(savedPVLen, pvLen, sizeof pvLen);
     Pos copy = cur;
     bool savedStop = stopFlag.load(); // B1: external stop already requested (e.g. during instant stages 1-5)
