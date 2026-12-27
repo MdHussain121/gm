@@ -10,6 +10,7 @@ struct TTE {
     atomic<uint64_t> data;
 };
 static_assert(sizeof(TTE) == 16, "TTE must be 16 bytes");
+static_assert(atomic<uint64_t>::is_always_lock_free, "TTE atomics must be lock-free");
 enum { T_EXACT = 1, T_LOWER = 2, T_UPPER = 3 };
 static inline uint64_t packTTData(int move, int16_t score, int8_t depth, uint8_t flag) {
     return (uint64_t)(uint32_t)move
@@ -24,13 +25,15 @@ static inline void unpackTTData(uint64_t d, int &move, int16_t &score, int8_t &d
     flag  = (uint8_t)(d >> 56);
 }
 static vector<TTE> tt; static TTE *ttPtr = nullptr; static U64 ttMask = 0;
+static size_t ttSizeMB = 0;
+static bool ttDirty = false;
 static void ttClear() {
-    for (auto &e : tt) {
-        e.keyXor.store(0, memory_order_relaxed);
-        e.data.store(0, memory_order_relaxed);
-    }
+    if (!ttPtr) return;
+    memset(static_cast<void *>(ttPtr), 0, tt.size() * sizeof(TTE));
+    ttDirty = false;
 }
 static void ttResize(size_t mb) {
+    if (ttPtr && mb == ttSizeMB) return;
     size_t n = 1; while (n * 2 * sizeof(TTE) <= mb * 1024 * 1024) n *= 2;
     // F12: build the new table first and swap only on success. On allocation
     // failure (bad_alloc/length_error, e.g. Hash 4096 = 4 GiB on a small-RAM
@@ -39,11 +42,9 @@ static void ttResize(size_t mb) {
     // must still answer readyok afterwards (previously uncaught -> terminate).
     try {
         vector<TTE> fresh(n);
-        for (auto &e : fresh) {
-            e.keyXor.store(0, memory_order_relaxed);
-            e.data.store(0, memory_order_relaxed);
-        }
         tt.swap(fresh); ttPtr = tt.data(); ttMask = n - 1;
+        ttSizeMB = mb;
+        ttDirty = false;
     } catch (...) {
         // Keep-old path: tt and ttMask untouched (see above).
     }
@@ -133,15 +134,18 @@ struct alignas(64) ThreadData {
     int threadId = 0;
     long long nodes = 0;
     atomic<long long> reportedNodes{0};
-    U64 histKeys[8192] = {};
     int histN = 0; // Section 7: enlarged + applyMove() headroom guard (see there)
     int killers[MAXPLY + 2][2] = {};
-    int history[2][64][64] = {};
+    int16_t history[2][64][64] = {};
     int pvTable[MAXPLY + 2][MAXPLY + 2] = {};
     int pvLen[MAXPLY + 2] = {};
     int counterMove[2][64][64] = {};
     long long rootShareAcc[4096] = {}; // R26: per-iteration nodes by root move bucket
+#ifdef GM_PROBE
     long long seeEligibleCap = 0, seePrunedCap = 0, seeEligibleQuiet = 0, seePrunedQuiet = 0;
+#endif
+    U64 histKeys[8192] = {};
+    PawnEntry pawnTT[PAWN_TT_SIZE] = {};
 #ifdef GM_STATS
     GMStats stats;
 #endif
@@ -157,23 +161,20 @@ static inline void bindGMStats(ThreadData &td) {
 static ThreadData mainTD;
 static vector<unique_ptr<ThreadData>> helperTDs;
 static int optThreads = 1;
+static struct MainPawnTTBinder {
+    MainPawnTTBinder() { bindPawnTT(mainTD.pawnTT); }
+} mainPawnTTBinder;
 
 static U64 (&histKeys)[8192] = mainTD.histKeys;
 static int &histN = mainTD.histN;
 static int (&killers)[MAXPLY + 2][2] = mainTD.killers;
-static int (&history)[2][64][64] = mainTD.history;
+static int16_t (&history)[2][64][64] = mainTD.history;
 static int (&pvTable)[MAXPLY + 2][MAXPLY + 2] = mainTD.pvTable;
 static int (&pvLen)[MAXPLY + 2] = mainTD.pvLen;
 static int (&counterMove)[2][64][64] = mainTD.counterMove;
-// Section 3 flagged techniques (compile-time -DGM_SEE/-DGM_CM/-DGM_IIR; all 0 => pristine search behaviour).
+// Section 3 flagged technique (compile-time -DGM_SEE; 0 => disable SEE pruning).
 #ifndef GM_SEE
 #define GM_SEE 1
-#endif
-#ifndef GM_CM
-#define GM_CM 0 // D4: harmless legacy define kept for -D compatibility; CM paths below are runtime-gated by optCounterMove and no longer consult GM_CM (former absolute-700k tier removed).
-#endif
-#ifndef GM_IIR
-#define GM_IIR 0 // D4: harmless legacy define kept for -D compatibility; IIR below is runtime-gated by optIIR/optIIRDepth (R12 corrected PV tier; optIIRNonPV deprecated-inert) and no longer consults GM_IIR.
 #endif
 static int lmrT[64][64];
 static atomic<bool> stopFlag(false);
@@ -238,7 +239,9 @@ static int optSeePruneQuiet = 0; // B2 toggle (requires master); spec07: separat
 static int optSeeQuietSlope = 20; // cp/depth^2 (spec07 start 20, sweep range 0-60)
 static int optSeeQuietDepth = 3; // B2: prune only when depth < this (spec07 start 3, sweep {2,3,4})
 static const int SEE_HINT_UNKNOWN = 1 << 29; // tryMove hint sentinel: no cached SEE available
-static long long &seeEligibleCap = mainTD.seeEligibleCap, &seePrunedCap = mainTD.seePrunedCap, &seeEligibleQuiet = mainTD.seeEligibleQuiet, &seePrunedQuiet = mainTD.seePrunedQuiet; // R15 counters, touched only when optSeePrune
+#ifdef GM_PROBE
+static long long &seeEligibleCap = mainTD.seeEligibleCap, &seePrunedCap = mainTD.seePrunedCap, &seeEligibleQuiet = mainTD.seeEligibleQuiet, &seePrunedQuiet = mainTD.seePrunedQuiet; // R15 counters, touched only under -DGM_PROBE
+#endif
 static inline int seeCapMargin(int depth, int slope) { return slope * depth; }
 static inline bool seeCapPrune(int seeVal, int depth, int slope, int depthCap) { return depth <= depthCap && seeVal < -seeCapMargin(depth, slope); }
 static inline int seeQuietMargin(int depth, int slope) { return slope * depth * depth; }
@@ -481,6 +484,7 @@ static void qsTTStoreBound(const Pos &p, int best, int origAlpha, int beta) {
     uint64_t nd = packTTData(0, (int16_t)best, 0, flag);
     e.keyXor.store(p.key ^ nd, memory_order_relaxed);
     e.data.store(nd, memory_order_relaxed);
+    if (!ttDirty) ttDirty = true;
 #ifdef GM_STATS
     if (gmStatsPtr) gmStatsPtr->qsTTStores++;
 #endif
@@ -490,7 +494,8 @@ template<int Pt, bool CapsOnly, typename EmitCap, typename EmitQuiet>
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((always_inline))
 #endif
-static inline bool genStagedPiece(const Pos &p, U64 opp, U64 targets, EmitCap &&emitCap, EmitQuiet &&emitQuiet) {
+static inline bool genStagedPiece(const Pos &p, U64 opp, U64 targets, EmitCap &&emitCap, EmitQuiet &&emitQuiet,
+                                  U64 *bCache = nullptr, U64 *rCache = nullptr, U64 *bValid = nullptr, U64 *rValid = nullptr) {
     int us = p.side, them = us ^ 1;
     const int attPen = VAL[0] - VAL[Pt] / 16;
     for (U64 b = p.bb[us * 6 + Pt]; b;) {
@@ -499,18 +504,34 @@ static inline bool genStagedPiece(const Pos &p, U64 opp, U64 targets, EmitCap &&
         if constexpr (Pt == KNIGHT) a = knightAtt[from] & targets;
         else if constexpr (Pt == BISHOP) {
             if (CapsOnly && !(pseudoBishopAtt[from] & opp)) continue;
-            a = bishopAtt(from, p.all) & targets;
+            U64 ba = bishopAtt(from, p.all);
+            if (bCache) { bCache[from] = ba; *bValid |= bit(from); }
+            a = ba & targets;
         } else if constexpr (Pt == ROOK) {
             if (CapsOnly && !(pseudoRookAtt[from] & opp)) continue;
-            a = rookAtt(from, p.all) & targets;
+            U64 ra = rookAtt(from, p.all);
+            if (rCache) { rCache[from] = ra; *rValid |= bit(from); }
+            a = ra & targets;
         } else if constexpr (Pt == QUEEN) {
             if constexpr (CapsOnly) {
                 a = 0;
-                if (pseudoBishopAtt[from] & opp) a |= bishopAtt(from, p.all);
-                if (pseudoRookAtt[from] & opp) a |= rookAtt(from, p.all);
+                if (pseudoBishopAtt[from] & opp) {
+                    U64 ba = bishopAtt(from, p.all);
+                    if (bCache) { bCache[from] = ba; *bValid |= bit(from); }
+                    a |= ba;
+                }
+                if (pseudoRookAtt[from] & opp) {
+                    U64 ra = rookAtt(from, p.all);
+                    if (rCache) { rCache[from] = ra; *rValid |= bit(from); }
+                    a |= ra;
+                }
                 a &= opp;
             } else {
-                a = (bishopAtt(from, p.all) | rookAtt(from, p.all)) & targets;
+                U64 ba = bishopAtt(from, p.all);
+                U64 ra = rookAtt(from, p.all);
+                if (bCache) { bCache[from] = ba; *bValid |= bit(from); }
+                if (rCache) { rCache[from] = ra; *rValid |= bit(from); }
+                a = (ba | ra) & targets;
             }
         } else {
             a = kingAtt[from] & targets;
@@ -529,7 +550,8 @@ static inline bool genStagedPiece(const Pos &p, U64 opp, U64 targets, EmitCap &&
 // Generates pseudo-legal moves directly into MVV-LVA-scored capture/promotion
 // and quiet lists in exact genMoves() relative order, skipping `searchedTT`.
 template<bool CapsOnly, int CapBase>
-static void genStagedMoves(const Pos &p, int searchedTT, bool chk, int *capMv, int *capSc, int &nCap, int *quietMv, int &nQuiet) {
+static void genStagedMoves(const Pos &p, int searchedTT, bool chk, int *capMv, int *capSc, int &nCap, int *quietMv, int &nQuiet,
+                           U64 *bCache = nullptr, U64 *rCache = nullptr, U64 *bValid = nullptr, U64 *rValid = nullptr) {
     nCap = 0; nQuiet = 0;
     int us = p.side, them = us ^ 1;
     U64 own = p.occ[us], opp = p.occ[them], all = p.all;
@@ -549,9 +571,9 @@ static void genStagedMoves(const Pos &p, int searchedTT, bool chk, int *capMv, i
         return true;
     };
     if (!genStagedPiece<KNIGHT, CapsOnly>(p, opp, targets, emitCap, emitQuiet)) return;
-    if (!genStagedPiece<BISHOP, CapsOnly>(p, opp, targets, emitCap, emitQuiet)) return;
-    if (!genStagedPiece<ROOK, CapsOnly>(p, opp, targets, emitCap, emitQuiet)) return;
-    if (!genStagedPiece<QUEEN, CapsOnly>(p, opp, targets, emitCap, emitQuiet)) return;
+    if (!genStagedPiece<BISHOP, CapsOnly>(p, opp, targets, emitCap, emitQuiet, bCache, rCache, bValid, rValid)) return;
+    if (!genStagedPiece<ROOK, CapsOnly>(p, opp, targets, emitCap, emitQuiet, bCache, rCache, bValid, rValid)) return;
+    if (!genStagedPiece<QUEEN, CapsOnly>(p, opp, targets, emitCap, emitQuiet, bCache, rCache, bValid, rValid)) return;
     if (!genStagedPiece<KING, CapsOnly>(p, opp, targets, emitCap, emitQuiet)) return;
     U64 pawns = p.bb[us * 6 + PAWN];
     if (pawns) {
@@ -605,7 +627,8 @@ static void genStagedMoves(const Pos &p, int searchedTT, bool chk, int *capMv, i
     }
 }
 
-static void genQuietMoves(const Pos &p, int searchedTT, bool chk, int *quietMv, int &nQuiet, int maxTotal) {
+static void genQuietMoves(const Pos &p, int searchedTT, bool chk, int *quietMv, int &nQuiet, int maxTotal,
+                          const U64 *bCache = nullptr, const U64 *rCache = nullptr, U64 bValid = 0, U64 rValid = 0) {
     nQuiet = 0;
     int us = p.side;
     U64 all = p.all, empty = ~all;
@@ -622,15 +645,19 @@ static void genQuietMoves(const Pos &p, int searchedTT, bool chk, int *quietMv, 
     }
     for (U64 b = p.bb[us * 6 + BISHOP]; b;) {
         int from = poplsb(b);
-        for (U64 q = bishopAtt(from, all) & empty; q;) { if (!emitQuiet(from | (poplsb(q) << 6))) return; }
+        U64 ba = (bCache && (bValid & bit(from))) ? bCache[from] : bishopAtt(from, all);
+        for (U64 q = ba & empty; q;) { if (!emitQuiet(from | (poplsb(q) << 6))) return; }
     }
     for (U64 b = p.bb[us * 6 + ROOK]; b;) {
         int from = poplsb(b);
-        for (U64 q = rookAtt(from, all) & empty; q;) { if (!emitQuiet(from | (poplsb(q) << 6))) return; }
+        U64 ra = (rCache && (rValid & bit(from))) ? rCache[from] : rookAtt(from, all);
+        for (U64 q = ra & empty; q;) { if (!emitQuiet(from | (poplsb(q) << 6))) return; }
     }
     for (U64 b = p.bb[us * 6 + QUEEN]; b;) {
         int from = poplsb(b);
-        for (U64 q = (bishopAtt(from, all) | rookAtt(from, all)) & empty; q;) { if (!emitQuiet(from | (poplsb(q) << 6))) return; }
+        U64 ba = (bCache && (bValid & bit(from))) ? bCache[from] : bishopAtt(from, all);
+        U64 ra = (rCache && (rValid & bit(from))) ? rCache[from] : rookAtt(from, all);
+        for (U64 q = (ba | ra) & empty; q;) { if (!emitQuiet(from | (poplsb(q) << 6))) return; }
     }
     for (U64 b = p.bb[us * 6 + KING]; b;) {
         int from = poplsb(b);
@@ -864,12 +891,12 @@ static void recordQuietCutoff(ThreadData &td, int us, int m, int prevMove, int d
     int bonus = optHistoryTune ? min(16 * depth * depth, 2048) : min(depth * depth, 400);
     bool recorded = false;
     for (int k = 0; k < nq; k++) {
-        int qm = quietList[k]; int &h = td.history[us][mfrom(qm)][mto(qm)];
+        int qm = quietList[k]; int16_t &h = td.history[us][mfrom(qm)][mto(qm)];
         int b = (qm == m) ? bonus : -bonus;
         if (qm == m) recorded = true;
-        h += b - h * abs(b) / 16384;
+        h = (int16_t)(h + b - h * abs(b) / 16384);
     }
-    if (!recorded) { int &h = td.history[us][mfrom(m)][mto(m)]; h += bonus - h * bonus / 16384; }
+    if (!recorded) { int16_t &h = td.history[us][mfrom(m)][mto(m)]; h = (int16_t)(h + bonus - h * bonus / 16384); }
 }
 
 static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, int prevMove = 0, int chkArg = -1, bool cutNode = false, int excludedMove = 0, ThreadData &td = mainTD, int pliesFromNull = 100) {
@@ -1080,13 +1107,27 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
 #if GM_SEE
         if (optSeePrune && legal > 1 && !pv && !chk && best > -(TB_SCORE_BASE - MAXPLY) && m != ttMove) {
             if (capture && !mpromo(m) && depth <= optSeeCapDepth && !getGivesCheck()) { // B1 captures
+#ifdef GM_PROBE
                 td.seeEligibleCap++; // eligible = all gates above + margin comparison below
+#endif
                 int sv = (seeHint != SEE_HINT_UNKNOWN) ? seeHint : seeMove(p, m); // cached by picker where computed
-                if (seeCapPrune(sv, depth, optSeeCapSlope, optSeeCapDepth)) { td.seePrunedCap++; return TM_CONT; }
+                if (seeCapPrune(sv, depth, optSeeCapSlope, optSeeCapDepth)) {
+#ifdef GM_PROBE
+                    td.seePrunedCap++;
+#endif
+                    return TM_CONT;
+                }
             } else if (optSeePruneQuiet && quiet && !(m & CASF) && depth < optSeeQuietDepth && !getGivesCheck()) { // B2 quiets (skip this move only)
+#ifdef GM_PROBE
                 td.seeEligibleQuiet++;
+#endif
                 int sv = seeQuietMove(p, m); // computed here: only cost when B2 on
-                if (seeQuietPrune(sv, depth, optSeeQuietSlope, optSeeQuietDepth)) { td.seePrunedQuiet++; return TM_CONT; }
+                if (seeQuietPrune(sv, depth, optSeeQuietSlope, optSeeQuietDepth)) {
+#ifdef GM_PROBE
+                    td.seePrunedQuiet++;
+#endif
+                    return TM_CONT;
+                }
             }
         }
 #endif
@@ -1176,6 +1217,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             uint64_t nd = packTTData(ttMove, (int16_t)toTT(multiCutVal, ply), (int8_t)writerDepth, T_LOWER);
             ePtr->keyXor.store(p.key ^ nd, memory_order_relaxed);
             ePtr->data.store(nd, memory_order_relaxed);
+            if (!ttDirty) ttDirty = true;
         }
     };
     int mv[MAXGENMOVES], mvSc[MAXGENMOVES], mvSee[MAXGENMOVES];
@@ -1202,10 +1244,11 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
         }
         {
             int capMv[MAXGENMOVES], nCap, nQuiet = 0;
+            U64 bCache[64], rCache[64], bValid = 0, rValid = 0;
             // Quiets land in mv[0..nQuiet), capture scores in mvSc, capture SEE
             // hints in mvSee (sp3 in-place reuse: bad captures compact into the
             // front slots of capMv/mvSc/mvSee, stage-4 quiet scores reuse mvSc).
-            genStagedMoves<true, 0>(p, searchedTT, chk, capMv, mvSc, nCap, nullptr, nQuiet);
+            genStagedMoves<true, 0>(p, searchedTT, chk, capMv, mvSc, nCap, nullptr, nQuiet, bCache, rCache, &bValid, &rValid);
             // Stage 1: Good captures (lazy SEE >= 0) & promotions; bad captures
             // compact in-place (nBad <= i always).
             int nBad = 0;
@@ -1214,6 +1257,17 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
                 swap(mvSc[i], mvSc[bi]); swap(capMv[i], capMv[bi]);
                 int m = capMv[i];
                 int curSc = mvSc[i];
+                if (!piInit) { initPinInfo(p, pi, chk ? 1 : 0); piInit = true; }
+                if (!isLegalMove(p, m, pi)) {
+#ifdef GM_STATS
+                    td.stats.stage1PickedCaps++;
+                    td.stats.stage1IllegalCaps++;
+#endif
+                    continue;
+                }
+#ifdef GM_STATS
+                td.stats.stage1PickedCaps++;
+#endif
                 bool isCap = (m & EPF) || p.mb[mto(m)] != EMPTY || mpromo(m);
                 int seeHint = SEE_HINT_UNKNOWN;
 #if GM_SEE
@@ -1226,13 +1280,6 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
                     }
                 }
 #endif
-#ifdef GM_STATS
-                {
-                    td.stats.stage1PickedCaps++;
-                    PinInfo piStat; initPinInfo(p, piStat, chk ? 1 : 0);
-                    if (!isLegalMove(p, m, piStat)) td.stats.stage1IllegalCaps++;
-                }
-#endif
                 int res = tryMove(m, seeHint);
                 if (res == TM_STOP) return 0;
                 if (res == TM_MULTICUT) { storeMultiCutTT(); return multiCutVal; }
@@ -1242,7 +1289,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
 #ifdef GM_STATS
             td.stats.genQuietCalls++;
 #endif
-            genQuietMoves(p, searchedTT, chk, mv, nQuiet, MAXGENMOVES - nCap);
+            genQuietMoves(p, searchedTT, chk, mv, nQuiet, MAXGENMOVES - nCap, bCache, rCache, bValid, rValid);
             // Stage 2: Killers (scanned from quiet slice mv[0..nQuiet) so they aren't searched twice).
             for (int ki = 0; ki < 2; ki++) {
                 int km = td.killers[ply][ki];
@@ -1315,10 +1362,133 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
             uint64_t nd = packTTData(bestMove, (int16_t)toTT(best, ply), (int8_t)writerDepth, flag);
             ePtr->keyXor.store(p.key ^ nd, memory_order_relaxed);
             ePtr->data.store(nd, memory_order_relaxed);
+            if (!ttDirty) ttDirty = true;
         }
     }
     return best;
 }
+
+static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, int prevMove, int chkArg, bool cutNode, int excludedMove, ThreadData &td, int pliesFromNull);
+
+// A-S15-02 (B-S8-S4): persistent RAII worker thread pool (replaces per-move spawn/join).
+struct WorkerPool {
+    mutex mtx;
+    condition_variable cvStart;
+    condition_variable cvDone;
+    vector<thread> threads;
+    uint64_t jobGen = 0;
+    int activeWorkers = 0;
+    bool shuttingDown = false;
+    Pos jobRoot;
+    int jobRootChk = 0;
+    int jobMaxDepth = 64;
+    int jobDeltaBase = 20;
+
+    void workerLoop(int idx) {
+        ThreadData &htd = *helperTDs[idx];
+        bindPawnTT(htd.pawnTT);
+#ifdef GM_STATS
+        bindGMStats(htd);
+#endif
+        uint64_t seenGen = 0;
+        for (;;) {
+            Pos hRoot;
+            int hRootChk, hMaxDepth, hDeltaBase;
+            {
+                unique_lock<mutex> lk(mtx);
+                cvStart.wait(lk, [&] { return shuttingDown || jobGen != seenGen; });
+                if (shuttingDown) return;
+                seenGen = jobGen;
+                hRoot = jobRoot;
+                hRootChk = jobRootChk;
+                hMaxDepth = jobMaxDepth;
+                hDeltaBase = jobDeltaBase + ((idx + 1) % 3) * 5;
+            }
+            int hScore = 0;
+            for (int depth = 1; depth <= hMaxDepth; depth++) {
+                if (stopFlag.load(memory_order_relaxed)) break;
+                if (depth > 1 && depth < hMaxDepth && ((depth + htd.threadId) & 1) == 0) continue;
+                int alpha = -INF, beta = INF, delta = hDeltaBase;
+                if (depth >= 5) { alpha = max(hScore - delta, -INF); beta = min(hScore + delta, INF); }
+                int s = 0;
+                for (;;) {
+                    s = search(hRoot, depth, alpha, beta, 0, false, 0, hRootChk, false, 0, htd);
+                    if (stopFlag.load(memory_order_relaxed)) break;
+                    if (s <= alpha) { beta = (alpha + beta) / 2; alpha = max(alpha - delta, -INF); delta *= 2; }
+                    else if (s >= beta) { beta = min(beta + delta, INF); delta *= 2; }
+                    else break;
+                    if (delta > 800) { alpha = -INF; beta = INF; }
+                }
+                if (stopFlag.load(memory_order_relaxed)) break;
+                hScore = s;
+                htd.reportedNodes.store(htd.nodes, memory_order_relaxed);
+            }
+            htd.reportedNodes.store(htd.nodes, memory_order_relaxed);
+            {
+                lock_guard<mutex> lk(mtx);
+                if (--activeWorkers == 0) cvDone.notify_all();
+            }
+        }
+    }
+
+    void ensureSize(int n) {
+        if ((int)threads.size() == n) return;
+        if (n < (int)threads.size()) {
+            shutdown();
+        }
+        while ((int)threads.size() < n) {
+            int idx = (int)threads.size();
+            try {
+                threads.emplace_back([this, idx]() { workerLoop(idx); });
+            } catch (...) {
+                break;
+            }
+        }
+    }
+
+    void start(int numHelpers, const Pos &root, int rootChk, int maxD, int deltaBase) {
+        ensureSize(numHelpers);
+        int n = (int)threads.size();
+        if (n <= 0) return;
+        {
+            lock_guard<mutex> lk(mtx);
+            jobRoot = root;
+            jobRootChk = rootChk;
+            jobMaxDepth = maxD;
+            jobDeltaBase = deltaBase;
+            activeWorkers = n;
+            jobGen++;
+        }
+        cvStart.notify_all();
+    }
+
+    void waitDone() {
+        unique_lock<mutex> lk(mtx);
+        if (activeWorkers == 0) return;
+        stopFlag.store(true, memory_order_relaxed);
+        cvDone.wait(lk, [&] { return activeWorkers == 0; });
+    }
+
+    void shutdown() {
+        {
+            lock_guard<mutex> lk(mtx);
+            if (threads.empty()) { shuttingDown = false; return; }
+            shuttingDown = true;
+            stopFlag.store(true, memory_order_relaxed);
+        }
+        cvStart.notify_all();
+        for (auto &t : threads) if (t.joinable()) t.join();
+        threads.clear();
+        {
+            lock_guard<mutex> lk(mtx);
+            shuttingDown = false;
+            activeWorkers = 0;
+        }
+    }
+
+    ~WorkerPool() { shutdown(); }
+};
+static WorkerPool workerPool;
 
 static int think(Pos &root, bool quiet = false) {
     // Section 7: stopFlag is cleared by the CALLER (UCI `go` handler before thread
@@ -1327,6 +1497,7 @@ static int think(Pos &root, bool quiet = false) {
     // this clear undid it and the search ran on).
     t0 = chrono::steady_clock::now(); mainTD.nodes = 0; mainTD.reportedNodes.store(0, memory_order_relaxed);
     pvLen[0] = 0; lastCompletedPVLen = 0; // A-S2-03 / B-S9-A3: prevent stale ponder leak
+    bindPawnTT(mainTD.pawnTT);
 #ifdef GM_STATS
     bindGMStats(mainTD);
 #endif
@@ -1349,24 +1520,25 @@ static int think(Pos &root, bool quiet = false) {
     if (rootFilterN > 0) for (int i = 0; i < legalCount; i++) if (moveInSet(mv[i], rootFilterMoves, rootFilterN)) { bestMove = mv[i]; break; }
     if (legalCount == 1) { thinkScore = 0; return onlyMove; } // S7 instant move: no search can change it (nodes stay 0); under a nonempty legal-intersected filter the sole move is in-filter by construction
     int rootChk = rootPi.checkers ? 1 : 0;
-    vector<thread> workers;
-    struct WorkerJoinGuard {
-        vector<thread> &ws;
-        ~WorkerJoinGuard() {
-            if (!ws.empty()) {
-                stopFlag.store(true, memory_order_relaxed);
-                for (auto &w : ws) if (w.joinable()) w.join();
-            }
+    struct WorkerPoolGuard {
+        WorkerPool &pool;
+        bool active = false;
+        ~WorkerPoolGuard() {
+            if (active) pool.waitDone();
         }
-    } workerGuard{workers};
+    } workerGuard{workerPool, false};
     if (optThreads > 1) {
-        try {
-            while ((int)helperTDs.size() < optThreads - 1) helperTDs.push_back(make_unique<ThreadData>());
-        } catch (...) {
-            // Keep however many helperTDs were allocated.
+        int wantHelpers = optThreads - 1;
+        if ((int)helperTDs.size() != wantHelpers) {
+            workerPool.shutdown();
+            try {
+                while ((int)helperTDs.size() < wantHelpers) helperTDs.push_back(make_unique<ThreadData>());
+            } catch (...) {
+                // Keep however many helperTDs were allocated.
+            }
+            if ((int)helperTDs.size() > wantHelpers) helperTDs.resize(wantHelpers);
         }
-        int numHelpers = min(optThreads - 1, (int)helperTDs.size());
-        if ((int)helperTDs.size() > numHelpers) helperTDs.resize(numHelpers);
+        int numHelpers = (int)helperTDs.size();
         for (int i = 0; i < numHelpers; i++) {
             ThreadData &htd = *helperTDs[i];
             htd.threadId = i + 1;
@@ -1378,42 +1550,12 @@ static int think(Pos &root, bool quiet = false) {
             htd.histN = mainTD.histN;
             memcpy(htd.histKeys, mainTD.histKeys, (size_t)mainTD.histN * sizeof(U64));
         }
-        try {
-            workers.reserve(numHelpers);
-            for (int i = 0; i < numHelpers; i++) {
-                workers.emplace_back([&, i]() {
-                    ThreadData &htd = *helperTDs[i];
-#ifdef GM_STATS
-                    bindGMStats(htd);
-#endif
-                    Pos hRoot = root;
-                    int hScore = 0;
-                    int hDeltaBase = optAspirationDelta + ((i + 1) % 3) * 5;
-                    for (int depth = 1; depth <= maxDepth; depth++) {
-                        if (stopFlag.load(memory_order_relaxed)) break;
-                        if (depth > 1 && depth < maxDepth && ((depth + htd.threadId) & 1) == 0) continue;
-                        int alpha = -INF, beta = INF, delta = hDeltaBase;
-                        if (depth >= 5) { alpha = max(hScore - delta, -INF); beta = min(hScore + delta, INF); }
-                        int s = 0;
-                        for (;;) {
-                            s = search(hRoot, depth, alpha, beta, 0, false, 0, rootChk, false, 0, htd);
-                            if (stopFlag.load(memory_order_relaxed)) break;
-                            if (s <= alpha) { beta = (alpha + beta) / 2; alpha = max(alpha - delta, -INF); delta *= 2; }
-                            else if (s >= beta) { beta = min(beta + delta, INF); delta *= 2; }
-                            else break;
-                            if (delta > 800) { alpha = -INF; beta = INF; }
-                        }
-                        if (stopFlag.load(memory_order_relaxed)) break;
-                        hScore = s;
-                        htd.reportedNodes.store(htd.nodes, memory_order_relaxed);
-                    }
-                    htd.reportedNodes.store(htd.nodes, memory_order_relaxed);
-                });
-            }
-        } catch (...) {
-            // Fall back to however many workers started successfully.
+        if (numHelpers > 0) {
+            workerPool.start(numHelpers, root, rootChk, maxDepth, optAspirationDelta);
+            workerGuard.active = true;
         }
-    } else {
+    } else if (!helperTDs.empty()) {
+        workerPool.shutdown();
         helperTDs.clear();
     }
     int score = 0;
@@ -1558,9 +1700,9 @@ static int think(Pos &root, bool quiet = false) {
         tsScore3 = tsScore2; tsHave3 = tsHave2; tsScore2 = tsScore1; tsHave2 = tsHave1; tsScore1 = s; tsHave1 = true; tsCompleted++;
         prevScore = s; prevBest = bestMove; havePrev = true;
     }
-    if (!workers.empty()) {
-        stopFlag = true;
-        for (auto &w : workers) w.join();
+    if (workerGuard.active) {
+        workerPool.waitDone();
+        workerGuard.active = false;
     }
     mainTD.reportedNodes.store(mainTD.nodes, memory_order_relaxed);
     thinkScore = score;

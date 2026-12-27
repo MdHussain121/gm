@@ -42,6 +42,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 // A-S9-03 / A-S8-04: resolve a relative default asset path against the
@@ -109,12 +114,101 @@ struct BookEntry {
 static vector<BookEntry> bookEntries;
 static bool bookLoaded = false;
 
+// B-S7-A1 (A-S9-02): RAII read-only memory mapping for large Polyglot books.
+struct BookMapping {
+    const unsigned char *base = nullptr;
+    const unsigned char *entries = nullptr;
+    size_t fileSize = 0;
+    size_t count = 0;
+#ifdef _WIN32
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    HANDLE hMap = nullptr;
+#else
+    int fd = -1;
+#endif
+    void close() {
+#ifdef _WIN32
+        if (base) { UnmapViewOfFile(base); base = nullptr; }
+        if (hMap) { CloseHandle(hMap); hMap = nullptr; }
+        if (hFile != INVALID_HANDLE_VALUE) { CloseHandle(hFile); hFile = INVALID_HANDLE_VALUE; }
+#else
+        if (base) { munmap(const_cast<unsigned char *>(base), fileSize); base = nullptr; }
+        if (fd >= 0) { ::close(fd); fd = -1; }
+#endif
+        entries = nullptr;
+        fileSize = 0;
+        count = 0;
+    }
+    ~BookMapping() { close(); }
+};
+static BookMapping bookMap;
+
 static inline uint16_t bookRd16(const unsigned char *p) { return (uint16_t)((p[0] << 8) | p[1]); }
 static inline uint32_t bookRd32(const unsigned char *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3]; }
 static inline uint64_t bookRd64(const unsigned char *p) {
     uint64_t v = 0;
     for (int i = 0; i < 8; i++) v = (v << 8) | p[i];
     return v;
+}
+
+static bool bookTryMmap(const string &loadPath) {
+    bookMap.close();
+#ifdef _WIN32
+    HANDLE hFile = CreateFileA(loadPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER li{};
+    if (!GetFileSizeEx(hFile, &li) || li.QuadPart < 65536 || (li.QuadPart % 16) != 0) {
+        CloseHandle(hFile);
+        return false;
+    }
+    size_t sz = (size_t)li.QuadPart;
+    HANDLE hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!hMap) { CloseHandle(hFile); return false; }
+    const unsigned char *base = (const unsigned char *)MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+    if (!base) { CloseHandle(hMap); CloseHandle(hFile); return false; }
+    bookMap.hFile = hFile;
+    bookMap.hMap = hMap;
+    bookMap.base = base;
+    bookMap.fileSize = sz;
+#else
+    int fd = ::open(loadPath.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < 65536 || (st.st_size % 16) != 0) {
+        ::close(fd);
+        return false;
+    }
+    size_t sz = (size_t)st.st_size;
+    void *p = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED) { ::close(fd); return false; }
+    bookMap.fd = fd;
+    bookMap.base = (const unsigned char *)p;
+    bookMap.fileSize = sz;
+#endif
+    size_t total = sz / 16;
+    size_t start = 0;
+    while (start < total && bookRd64(bookMap.base + start * 16) == 0) start++;
+    if (start >= total) { bookMap.close(); return false; }
+    size_t n = total - start;
+    const unsigned char *ents = bookMap.base + start * 16;
+    // Fast sortedness check (sample + boundaries) without faulting all pages.
+    auto checkSortedPair = [&](size_t i) -> bool {
+        U64 k0 = bookRd64(ents + i * 16);
+        U64 k1 = bookRd64(ents + (i + 1) * 16);
+        return k0 != 0 && k1 != 0 && k0 <= k1;
+    };
+    bool ok = true;
+    size_t edge = min<size_t>(n > 1 ? n - 1 : 0, 64);
+    for (size_t i = 0; i < edge && ok; i++) ok = checkSortedPair(i);
+    for (size_t i = (n > edge + 1 ? n - 1 - edge : 0); i + 1 < n && ok; i++) ok = checkSortedPair(i);
+    if (ok && n > 256) {
+        size_t step = n / 128;
+        for (size_t i = step; i + 1 < n && ok; i += step) ok = checkSortedPair(i);
+    }
+    if (!ok) { bookMap.close(); return false; }
+    bookMap.entries = ents;
+    bookMap.count = n;
+    return true;
 }
 
 // (Re)load the book from optBookFile. Caller discipline: update
@@ -124,6 +218,7 @@ static inline uint64_t bookRd64(const unsigned char *p) {
 // engine fully functional. Entries are sorted by (key, move) defensively
 // (the builder guarantees key order; probing uses equal_range).
 static void bookLoad() {
+    bookMap.close();
     vector<BookEntry>().swap(bookEntries);
     bookLoaded = false;
     if (!optOwnBook) {
@@ -136,6 +231,12 @@ static void bookLoad() {
     std::error_code ec;
     if (!std::filesystem::exists(loadPath, ec) && !std::filesystem::path(loadPath).is_absolute()) {
         loadPath = resolveDefaultAssetPath(loadPath);
+    }
+    if (bookTryMmap(loadPath)) {
+        bookLoaded = true;
+        printf("info string OwnBook: mapped %zu entries from '%s'\n", bookMap.count, optBookFile.c_str());
+        fflush(stdout);
+        return;
     }
     ifstream in(loadPath, ios::binary | ios::ate);
     if (!in) {
@@ -243,35 +344,54 @@ static inline int bookMaxPlyForTc(long long tcMs) {
 }
 
 static int bookProbeMoveEx(const Pos &p, int ply, bool isStandardStart, int maxPlyOverride = -1) {
-    if (!optOwnBook || !bookLoaded || bookEntries.empty()) return 0;
+    if (!optOwnBook || !bookLoaded || (bookMap.count == 0 && bookEntries.empty())) return 0;
     if (!isStandardStart) return 0;
     int maxPly = (maxPlyOverride >= 0) ? maxPlyOverride : optBookMaxPly;
     if (maxPly <= 0 || ply < 0 || ply > maxPly) return 0;
     U64 key = polyglotKey(p);
-    BookEntry probe{key, 0, 0, 0};
-    auto range = equal_range(bookEntries.begin(), bookEntries.end(), probe,
-                             [](const BookEntry &a, const BookEntry &b) { return a.key < b.key; });
-    auto lo = range.first, hi = range.second;
     struct Cand { int move; int weight; uint16_t raw; };
     vector<Cand> cands;
-    for (auto it = lo; it != hi; ++it) {
-        if ((int)it->weight < optBookMinWeight) continue;
-        // from==to would be a piece-drop encoding (Crazyhouse); standard
-        // book matching simply leaves it unmatched (bookMatchMove finds no
-        // legal move with from==to in normal movegen).
-        int em = bookMatchMove(p, it->move);
-        if (!em) continue;
-        cands.push_back(Cand{em, (int)it->weight, it->move});
+    if (bookMap.count > 0) {
+        size_t lo = 0, hi = bookMap.count;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (bookRd64(bookMap.entries + mid * 16) < key) lo = mid + 1;
+            else hi = mid;
+        }
+        for (size_t i = lo; i < bookMap.count; i++) {
+            const unsigned char *e = bookMap.entries + i * 16;
+            if (bookRd64(e) != key) break;
+            uint16_t w = bookRd16(e + 10);
+            if ((int)w < optBookMinWeight) continue;
+            uint16_t raw = bookRd16(e + 8);
+            int em = bookMatchMove(p, raw);
+            if (!em) continue;
+            cands.push_back(Cand{em, (int)w, raw});
+        }
+    } else {
+        BookEntry probe{key, 0, 0, 0};
+        auto range = equal_range(bookEntries.begin(), bookEntries.end(), probe,
+                                 [](const BookEntry &a, const BookEntry &b) { return a.key < b.key; });
+        for (auto it = range.first; it != range.second; ++it) {
+            if ((int)it->weight < optBookMinWeight) continue;
+            int em = bookMatchMove(p, it->move);
+            if (!em) continue;
+            cands.push_back(Cand{em, (int)it->weight, it->move});
+        }
     }
     if (cands.empty()) return 0;
     if (optBookMode == 1) { // weighted
         long long total = 0;
         for (auto &c : cands) total += c.weight;
         if (total <= 0) return 0;
-        U64 seed = (U64)chrono::steady_clock::now().time_since_epoch().count()
-                   ^ (key + 0x9E3779B97F4A7C15ULL * (++bookRngCounter + 1));
-        mt19937_64 rng(seed);
-        long long pick = (long long)(rng() % (U64)total);
+        U64 z = (U64)chrono::steady_clock::now().time_since_epoch().count()
+                ^ (key + 0x9E3779B97F4A7C15ULL * (++bookRngCounter + 1));
+        // A-S9-09: lightweight splitmix64 step instead of 2.5 KB mt19937_64.
+        z += 0x9E3779B97F4A7C15ULL;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z = z ^ (z >> 31);
+        long long pick = (long long)(z % (U64)total);
         long long acc = 0;
         for (auto &c : cands) { acc += c.weight; if (pick < acc) return c.move; }
         return cands.back().move;

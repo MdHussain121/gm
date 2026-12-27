@@ -286,6 +286,9 @@ static int tbCountFiles(const string &pathStr) {
 // stopSearch()'d (tb_init frees tables; concurrent probes would race).
 // Always prints the UCI info line; empty/<empty>/bad paths disable probing.
 static void tbSetPath(const string &pathStr, bool quiet = false) {
+    static bool tbInitDone = false;
+    if (tbInitDone && pathStr == optSyzygyPath) return;
+    tbInitDone = true;
     optSyzygyPath = pathStr;
     if (pathStr.empty() || pathStr == "<empty>") {
         tb_init("");

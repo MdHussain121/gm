@@ -489,7 +489,7 @@ static void uciLoop() {
             printf("uciok\n");
         } else if (cmd == "isready") { printf("readyok\n");
         } else if (cmd == "ucinewgame") {
-            stopSearch(); ttClear(); memset(history, 0, sizeof history);
+            stopSearch(); if (ttDirty) ttClear(); memset(history, 0, sizeof history);
             for (auto &h : helperTDs) memset(h->history, 0, sizeof h->history);
             lastMateValid = false; // Phase 3: expire verified-mate state on new game
             pvLen[0] = 0; lastCompletedPVLen = 0;
@@ -543,12 +543,12 @@ static void uciLoop() {
             }
             // A-S9-06: OwnBook accepts both check (true/false) and legacy spin (1/0).
             else if (name == "OwnBook") {
-                if (val == "true" || val == "1") { optOwnBook = 1; bookLoad(); }
-                else if (val == "false" || val == "0") { optOwnBook = 0; bookLoad(); }
+                int nv = (val == "true" || val == "1") ? 1 : ((val == "false" || val == "0") ? 0 : -1);
+                if (nv >= 0 && nv != optOwnBook) { optOwnBook = nv; bookLoad(); }
             }
             // Syzygy (Phase 2): stopSearch() already ran above (tb_init frees tables).
             else if (name == "SyzygyPath") tbSetPath(val);
-            else if (name == "BookFile") { optBookFile = val; bookLoad(); }
+            else if (name == "BookFile") { if (val != optBookFile) { optBookFile = val; bookLoad(); } }
             else if (name == "BookMode") { if (val == "weighted") optBookMode = 1; else if (val == "best") optBookMode = 0; }
             else if (validNum) {
                 if (name == "Hash") ttResize(clampOpt(v, 1, 4096));
