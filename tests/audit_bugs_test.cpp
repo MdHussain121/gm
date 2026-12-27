@@ -62,24 +62,29 @@ int main() {
     //    and pliesFromNull bounds repetition scan
     {
         Pos p;
-        // Legal position: White extra queen, Black NOT in check, halfmove clock 99.
-        // Searching at depth 4 must NOT return 0 via a null move pushing half to 100.
-        bool fenOk = parseFenStrict(p, "4k3/8/8/8/3Q4/8/8/4K2R w - - 99 50");
+        // Legal position: White extra queen & rook, Black to move, halfmove clock 99.
+        // At ply=1, beta<=0, nullOk=true, a null move must NOT increment q.half to 100
+        // and falsely return a 50-move draw score (0) instead of a huge negative score.
+        bool fenOk = parseFenStrict(p, "4k2r/p7/8/8/3q4/8/8/4K3 w - - 99 50");
         check(fenOk && p.half == 99, "A-S2-02_valid_half99_fen", "half=" + to_string(p.half));
         histN = 1; histKeys[0] = p.key;
         stopFlag = false; softMs = hardMs = 1LL << 40; nodeLimit = 0;
         t0 = chrono::steady_clock::now();
         ttClear();
-        int s = search(p, 4, -INF, INF, 0, true);
-        // Repetition scan test: put p.key in histKeys 4 plies back, compare pliesFromNull=0 vs 4
+        int s = search(p, 4, -INF, 0, 1, true, 0, -1, false, 0, mainTD, 10);
+        // Repetition scan test (half=10 so normal moves don't hit 50-move draw):
+        // put p.key in histKeys 4 plies back, compare pliesFromNull=0 vs 4
+        Pos pr;
+        bool fenOk2 = parseFenStrict(pr, "4k3/8/8/8/3Q4/8/8/4K2R w - - 10 50");
+        check(fenOk2 && pr.half == 10, "A-S2-02_valid_rep_fen", "half=" + to_string(pr.half));
         histN = 5;
-        histKeys[0] = p.key; histKeys[1] = 1; histKeys[2] = 2; histKeys[3] = 3; histKeys[4] = p.key;
+        histKeys[0] = pr.key; histKeys[1] = 1; histKeys[2] = 2; histKeys[3] = 3; histKeys[4] = pr.key;
         ttClear();
-        int sNoRep = search(p, 1, -INF, INF, 1, false, 0, -1, false, 0, mainTD, 0);
+        int sNoRep = search(pr, 1, -INF, INF, 1, false, 0, -1, false, 0, mainTD, 0);
         ttClear();
-        int sWithRep = search(p, 1, -INF, INF, 1, false, 0, -1, false, 0, mainTD, 4);
-        check(s != 0, "A-S2-02_half99_null_no_false_draw", "score=" + to_string(s));
-        check(sNoRep != 0, "A-S2-02_pliesFromNull_blocks_rep", "score=" + to_string(sNoRep));
+        int sWithRep = search(pr, 1, -INF, INF, 1, false, 0, -1, false, 0, mainTD, 4);
+        check(s < -500, "A-S2-02_half99_null_no_false_draw", "score=" + to_string(s));
+        check(sNoRep > 500, "A-S2-02_pliesFromNull_blocks_rep", "score=" + to_string(sNoRep));
         check(sWithRep == 0, "A-S2-02_pliesFromNull4_sees_rep", "score=" + to_string(sWithRep));
     }
 
