@@ -494,7 +494,8 @@ template<int Pt, bool CapsOnly, typename EmitCap, typename EmitQuiet>
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((always_inline))
 #endif
-static inline bool genStagedPiece(const Pos &p, U64 opp, U64 targets, EmitCap &&emitCap, EmitQuiet &&emitQuiet) {
+static inline bool genStagedPiece(const Pos &p, U64 opp, U64 targets, EmitCap &&emitCap, EmitQuiet &&emitQuiet,
+                                  U64 *bCache = nullptr, U64 *rCache = nullptr, U64 *bValid = nullptr, U64 *rValid = nullptr) {
     int us = p.side, them = us ^ 1;
     const int attPen = VAL[0] - VAL[Pt] / 16;
     for (U64 b = p.bb[us * 6 + Pt]; b;) {
@@ -503,18 +504,34 @@ static inline bool genStagedPiece(const Pos &p, U64 opp, U64 targets, EmitCap &&
         if constexpr (Pt == KNIGHT) a = knightAtt[from] & targets;
         else if constexpr (Pt == BISHOP) {
             if (CapsOnly && !(pseudoBishopAtt[from] & opp)) continue;
-            a = bishopAtt(from, p.all) & targets;
+            U64 ba = bishopAtt(from, p.all);
+            if (bCache) { bCache[from] = ba; *bValid |= bit(from); }
+            a = ba & targets;
         } else if constexpr (Pt == ROOK) {
             if (CapsOnly && !(pseudoRookAtt[from] & opp)) continue;
-            a = rookAtt(from, p.all) & targets;
+            U64 ra = rookAtt(from, p.all);
+            if (rCache) { rCache[from] = ra; *rValid |= bit(from); }
+            a = ra & targets;
         } else if constexpr (Pt == QUEEN) {
             if constexpr (CapsOnly) {
                 a = 0;
-                if (pseudoBishopAtt[from] & opp) a |= bishopAtt(from, p.all);
-                if (pseudoRookAtt[from] & opp) a |= rookAtt(from, p.all);
+                if (pseudoBishopAtt[from] & opp) {
+                    U64 ba = bishopAtt(from, p.all);
+                    if (bCache) { bCache[from] = ba; *bValid |= bit(from); }
+                    a |= ba;
+                }
+                if (pseudoRookAtt[from] & opp) {
+                    U64 ra = rookAtt(from, p.all);
+                    if (rCache) { rCache[from] = ra; *rValid |= bit(from); }
+                    a |= ra;
+                }
                 a &= opp;
             } else {
-                a = (bishopAtt(from, p.all) | rookAtt(from, p.all)) & targets;
+                U64 ba = bishopAtt(from, p.all);
+                U64 ra = rookAtt(from, p.all);
+                if (bCache) { bCache[from] = ba; *bValid |= bit(from); }
+                if (rCache) { rCache[from] = ra; *rValid |= bit(from); }
+                a = (ba | ra) & targets;
             }
         } else {
             a = kingAtt[from] & targets;
@@ -533,7 +550,8 @@ static inline bool genStagedPiece(const Pos &p, U64 opp, U64 targets, EmitCap &&
 // Generates pseudo-legal moves directly into MVV-LVA-scored capture/promotion
 // and quiet lists in exact genMoves() relative order, skipping `searchedTT`.
 template<bool CapsOnly, int CapBase>
-static void genStagedMoves(const Pos &p, int searchedTT, bool chk, int *capMv, int *capSc, int &nCap, int *quietMv, int &nQuiet) {
+static void genStagedMoves(const Pos &p, int searchedTT, bool chk, int *capMv, int *capSc, int &nCap, int *quietMv, int &nQuiet,
+                           U64 *bCache = nullptr, U64 *rCache = nullptr, U64 *bValid = nullptr, U64 *rValid = nullptr) {
     nCap = 0; nQuiet = 0;
     int us = p.side, them = us ^ 1;
     U64 own = p.occ[us], opp = p.occ[them], all = p.all;
@@ -553,9 +571,9 @@ static void genStagedMoves(const Pos &p, int searchedTT, bool chk, int *capMv, i
         return true;
     };
     if (!genStagedPiece<KNIGHT, CapsOnly>(p, opp, targets, emitCap, emitQuiet)) return;
-    if (!genStagedPiece<BISHOP, CapsOnly>(p, opp, targets, emitCap, emitQuiet)) return;
-    if (!genStagedPiece<ROOK, CapsOnly>(p, opp, targets, emitCap, emitQuiet)) return;
-    if (!genStagedPiece<QUEEN, CapsOnly>(p, opp, targets, emitCap, emitQuiet)) return;
+    if (!genStagedPiece<BISHOP, CapsOnly>(p, opp, targets, emitCap, emitQuiet, bCache, rCache, bValid, rValid)) return;
+    if (!genStagedPiece<ROOK, CapsOnly>(p, opp, targets, emitCap, emitQuiet, bCache, rCache, bValid, rValid)) return;
+    if (!genStagedPiece<QUEEN, CapsOnly>(p, opp, targets, emitCap, emitQuiet, bCache, rCache, bValid, rValid)) return;
     if (!genStagedPiece<KING, CapsOnly>(p, opp, targets, emitCap, emitQuiet)) return;
     U64 pawns = p.bb[us * 6 + PAWN];
     if (pawns) {
@@ -609,7 +627,8 @@ static void genStagedMoves(const Pos &p, int searchedTT, bool chk, int *capMv, i
     }
 }
 
-static void genQuietMoves(const Pos &p, int searchedTT, bool chk, int *quietMv, int &nQuiet, int maxTotal) {
+static void genQuietMoves(const Pos &p, int searchedTT, bool chk, int *quietMv, int &nQuiet, int maxTotal,
+                          const U64 *bCache = nullptr, const U64 *rCache = nullptr, U64 bValid = 0, U64 rValid = 0) {
     nQuiet = 0;
     int us = p.side;
     U64 all = p.all, empty = ~all;
@@ -626,15 +645,19 @@ static void genQuietMoves(const Pos &p, int searchedTT, bool chk, int *quietMv, 
     }
     for (U64 b = p.bb[us * 6 + BISHOP]; b;) {
         int from = poplsb(b);
-        for (U64 q = bishopAtt(from, all) & empty; q;) { if (!emitQuiet(from | (poplsb(q) << 6))) return; }
+        U64 ba = (bCache && (bValid & bit(from))) ? bCache[from] : bishopAtt(from, all);
+        for (U64 q = ba & empty; q;) { if (!emitQuiet(from | (poplsb(q) << 6))) return; }
     }
     for (U64 b = p.bb[us * 6 + ROOK]; b;) {
         int from = poplsb(b);
-        for (U64 q = rookAtt(from, all) & empty; q;) { if (!emitQuiet(from | (poplsb(q) << 6))) return; }
+        U64 ra = (rCache && (rValid & bit(from))) ? rCache[from] : rookAtt(from, all);
+        for (U64 q = ra & empty; q;) { if (!emitQuiet(from | (poplsb(q) << 6))) return; }
     }
     for (U64 b = p.bb[us * 6 + QUEEN]; b;) {
         int from = poplsb(b);
-        for (U64 q = (bishopAtt(from, all) | rookAtt(from, all)) & empty; q;) { if (!emitQuiet(from | (poplsb(q) << 6))) return; }
+        U64 ba = (bCache && (bValid & bit(from))) ? bCache[from] : bishopAtt(from, all);
+        U64 ra = (rCache && (rValid & bit(from))) ? rCache[from] : rookAtt(from, all);
+        for (U64 q = (ba | ra) & empty; q;) { if (!emitQuiet(from | (poplsb(q) << 6))) return; }
     }
     for (U64 b = p.bb[us * 6 + KING]; b;) {
         int from = poplsb(b);
@@ -1206,10 +1229,11 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
         }
         {
             int capMv[MAXGENMOVES], nCap, nQuiet = 0;
+            U64 bCache[64], rCache[64], bValid = 0, rValid = 0;
             // Quiets land in mv[0..nQuiet), capture scores in mvSc, capture SEE
             // hints in mvSee (sp3 in-place reuse: bad captures compact into the
             // front slots of capMv/mvSc/mvSee, stage-4 quiet scores reuse mvSc).
-            genStagedMoves<true, 0>(p, searchedTT, chk, capMv, mvSc, nCap, nullptr, nQuiet);
+            genStagedMoves<true, 0>(p, searchedTT, chk, capMv, mvSc, nCap, nullptr, nQuiet, bCache, rCache, &bValid, &rValid);
             // Stage 1: Good captures (lazy SEE >= 0) & promotions; bad captures
             // compact in-place (nBad <= i always).
             int nBad = 0;
@@ -1250,7 +1274,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
 #ifdef GM_STATS
             td.stats.genQuietCalls++;
 #endif
-            genQuietMoves(p, searchedTT, chk, mv, nQuiet, MAXGENMOVES - nCap);
+            genQuietMoves(p, searchedTT, chk, mv, nQuiet, MAXGENMOVES - nCap, bCache, rCache, bValid, rValid);
             // Stage 2: Killers (scanned from quiet slice mv[0..nQuiet) so they aren't searched twice).
             for (int ki = 0; ki < 2; ki++) {
                 int km = td.killers[ply][ki];
