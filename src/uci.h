@@ -264,6 +264,7 @@ static int verifiedMateMove(const Pos &cur, int &mateMovesOut) {
     for (auto &h : helperTDs) h->reportedNodes.store(0, memory_order_relaxed);
     auto verifyStart = t0;
     nodeLimit = optInstantVerifyNodes; softMs = hardMs = max(1LL, savedHard); stopFlag = false;
+    bindPawnTT(mainTD.pawnTT); // fix 0xC0000005 crash: searchThread has null gmPawnTTPtr before think()
     int vs = search(copy, remaining, -INF, INF, 0, false);
     mainTD.reportedNodes.store(mainTD.nodes, memory_order_relaxed);
     long long verifyMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - verifyStart).count();
@@ -863,6 +864,7 @@ static void uciLoop() {
             ponderHitFlag.store(false, memory_order_relaxed);
             ponderActive.store(ponder, memory_order_release);
             searchThread = thread([root, ponder, inf, normalTimedGo, goBookMaxPly]() mutable {
+                bindPawnTT(mainTD.pawnTT); // fix 0xC0000005 crash: bind pawnTT on fresh UCI search thread
                 bool stageActive = normalTimedGo && optInstantMoves != 0;
                 int instantMove = 0, instantMateMoves = 0; bool instantIsMate = false;
                 if (stageActive) instantMove = instantProbeMove(root, instantMateMoves, instantIsMate, goBookMaxPly);
