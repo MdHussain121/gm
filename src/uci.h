@@ -395,7 +395,7 @@ static void uciLoop() {
                     if (tbCountFiles(tbDir) > 0) tbSetPath(tbDir, true);
                 }
             }
-            printf("id name GMBot 1.2\nid author Claude\noption name Hash type spin default 128 min 1 max 4096\n");
+            printf("id name GMBot 1.3\nid author Claude\noption name Hash type spin default 128 min 1 max 4096\n");
             printf("option name Threads type spin default %d min 1 max 16\n", optThreads);
             printf("option name Ponder type check default %s\n", optPonder ? "true" : "false");
             printf("option name AspirationDelta type spin default %d min 1 max 500\n", optAspirationDelta);

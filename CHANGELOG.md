@@ -8,6 +8,25 @@ rounds: `bench 12` = `d14080e2358fd631` (5,302,475 nodes); from opt1 the
 default (StagedPick ON) is `5c672c75f20864e3` (5,741,032 nodes), with
 `StagedPick=0` reproducing the old signature exactly.
 
+## v1.3.0 — 2026-12-31
+
+Engine ID bumped to `GMBot 1.3`. New default bench signature:
+`87294ec0d4d36787` (6,856,180 nodes @ depth 12).
+
+- **Correctness & stability:**
+  - Fixed `0xC0000005` crash on fresh UCI `searchThread` / `verifiedMateMove()` by binding `gmPawnTTPtr` to `mainTD.pawnTT` (`tests/pawntt_bind_crash_test.cpp`).
+  - Syzygy TB score guards, removed halfmove-blind depth-100 TT poisoning, `rule50` WDL handling, mate-in-1 tiebreak, effective castling rights, and limit 7.
+  - Search correctness: null-move halfmove / `pliesFromNull`, `ply > 0` root guards, SE `!pv` + `storeMultiCutTT()`, winning-mate timed-only exit, quiet promo SEE, `completedPV` ponder snapshot.
+  - Eval, position, book, UCI, and time-management fixes (`A-S5-*`, `A-S1-*`, `A-S7-*`, `A-S9-*`, `A-S10-*`).
+  - Reverted `A-S3-01` (cut-node IIR `minDepth` back from 6 to 4) after it did not pass its own SPRT.
+- **Same-behaviour speed & memory:**
+  - Legality before SEE in staged Stage-1, `pawnTT` in `ThreadData` + persistent RAII `WorkerPool`, slider-attack cache from caps to quiet stage.
+  - Polyglot `book.bin` mmap + `splitmix64` (faster startup), deferred 128 MiB TT allocation on `perft`/`divide`, `memset` TT clear, `int16_t` history table.
+- **Tooling & verification:**
+  - Pentanomial SPRT in `tests/match.py`, fixed Texel/SPSA pipeline, zero-overhead `#ifdef GM_STATS` counters, Makefile/CMake/CI build fixes.
+  - GitHub Actions CI green on Linux, macOS, Windows/MinGW, and Linux ASan/UBSan + TSan (`Threads=1,2,4,8`, `ponderhit`/`stop` stress: 0 errors, 0 races).
+  - Match vs `v1.2.0` (`fee66e9`) at `5+0.05` (`openings_600.epd`, `Threads=1`, `Hash=128`): `+2.85 ± 6.90` Elo over 4,143 games (`W=1123, L=1090, D=1930`, 0 timeouts, 0 crashes; stopped early before SPRT bound).
+
 ## v1.2.0 — 2026-12-24
 
 Engine ID bumped to `GMBot 1.2`. New default bench signature:
