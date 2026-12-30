@@ -1012,7 +1012,7 @@ static int search(Pos &p, int depth, int alpha, int beta, int ply, bool nullOk, 
     // and before static eval/RFP/null; depth-- feeds the RFP margin and null
     // reduction below (known interaction, logged in reports/r12-iir.md).
     // optIIRNonPV is deprecated/inert (kept registered for UCI compatibility).
-    if (iirEligible(optIIR, pv, ttMove, chk, depth, ply, optIIRDepth, cutNode, excludedMove)) depth--; // internal iterative reduction (PV + cut-node)
+    if (iirEligible(optIIR, pv, ttMove, chk, depth, ply, pv ? optIIRDepth : 4, cutNode, excludedMove)) depth--; // internal iterative reduction (PV + cut-node)
 #ifdef GM_STATS
     if (!chk) {
         td.stats.evalSearch++;
